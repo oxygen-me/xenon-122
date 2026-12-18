@@ -1,7 +1,10 @@
-# Executable entry point for xenon-122
+import sys
+from xenon.core.application import XenonApplication
 
-def main() -> None:
-    print("your mom")
+
+def main() -> int:
+    application = XenonApplication(sys.argv)
+    return application.run()
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
