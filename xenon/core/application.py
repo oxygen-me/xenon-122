@@ -1,14 +1,15 @@
 """xenon-122 application composition and lifecycle."""
 
-from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
 
-from xenon.gui.shell import Shell
 from xenon.core.events import EventBus
+from xenon.core.tasks import TaskManager
+from xenon.gui.shell import Shell
 from xenon.metadata import (
     APPLICATION_NAME,
-    VERSION,
     ORGANIZATION_NAME,
+    VERSION,
 )
 
 
@@ -18,13 +19,21 @@ class XenonApplication:
         self._configure_metadata()
 
         self.event_bus = EventBus()
+        self.task_manager = TaskManager(self.event_bus)
+
+        self.shell: Shell | None = None
 
     def run(self) -> int:
-        self.shell = Shell(self.event_bus)
+        self.shell = Shell(
+            event_bus=self.event_bus,
+            task_manager=self.task_manager,
+        )
         self.shell.show()
+
         return self.qt_app.exec()
 
-    def _configure_metadata(self) -> None:
+    @staticmethod
+    def _configure_metadata() -> None:
         QCoreApplication.setApplicationName(APPLICATION_NAME)
         QCoreApplication.setApplicationVersion(VERSION)
         QCoreApplication.setOrganizationName(ORGANIZATION_NAME)

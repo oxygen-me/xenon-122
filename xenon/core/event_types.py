@@ -14,16 +14,6 @@ class DownloadProgress(Event):
     status: str
 
 
-@dataclass(frozen=True)
-class TaskCompleted(Event):
-    task_id: str
-
-
-@dataclass(frozen=True)
-class TaskFailed(Event):
-    task_id: str
-    error: str
-
 
 @dataclass(frozen=True)
 class TaskStarted(Event):

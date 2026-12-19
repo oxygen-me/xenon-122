@@ -3,7 +3,7 @@ import pytest
 from xenon.core.events import EventBus
 from xenon.core.event_types import (
     DownloadProgress,
-    TaskCompleted,
+    TaskFinished,
 )
 
 
@@ -73,7 +73,7 @@ def test_event_types_are_isolated() -> None:
 
     event_bus.subscribe(DownloadProgress, received.append)
 
-    event_bus.publish(TaskCompleted("task-001"))
+    event_bus.publish(TaskFinished("task-001", "test", "pass"))
 
     assert received == []
 

@@ -182,6 +182,9 @@ class TaskManager(QObject):
         if not task.is_finished:
             raise RuntimeError("Cannot remove an unfinished task.")
 
+        if task_id in self._workers:
+            raise RuntimeError("Cannot remove a task while its worker is active.")
+
         return self._tasks.pop(task_id)
 
     def submit(
@@ -394,7 +397,6 @@ class TaskManager(QObject):
         task = self.get(task_id)
 
         if task is None or task.is_finished:
-            self._cleanup_worker(task_id)
             return
 
         task.result = result
@@ -405,7 +407,6 @@ class TaskManager(QObject):
         task = self.get(task_id)
 
         if task is None or task.is_finished:
-            self._cleanup_worker(task_id)
             return
 
         self.fail(task_id, error)
@@ -415,7 +416,6 @@ class TaskManager(QObject):
         task = self.get(task_id)
 
         if task is None or task.is_finished:
-            self._cleanup_worker(task_id)
             return
 
         if task.status == TaskStatus.RUNNING:
