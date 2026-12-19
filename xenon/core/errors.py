@@ -27,3 +27,19 @@ class OperationCancelledError(OperationError):
 
 class ConfigurationError(XenonError):
     """Raised when application configuration is invalid or unavailable."""
+
+
+class MediaProbeError(OperationError):
+    """Base error for media probing operations."""
+
+
+class FFprobeNotFoundError(MediaProbeError):
+    """FFprobe executable could not be located."""
+
+
+class FFprobeExecutionError(MediaProbeError):
+    """FFprobe failed while processing a media file."""
+
+
+class FFprobeParseError(MediaProbeError):
+    """FFprobe returned invalid or unexpected JSON data."""
