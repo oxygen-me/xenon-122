@@ -10,7 +10,7 @@ class Event:
 @dataclass(frozen=True)
 class DownloadProgress(Event):
     task_id: str
-    percentage: str
+    percentage: float
     status: str
 
 
