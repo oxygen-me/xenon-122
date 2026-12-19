@@ -14,7 +14,7 @@ from xenon.metadata import (
 
 class XenonApplication:
     def __init__(self, argv: list[str]) -> None:
-        self.qt = QApplication(argv)
+        self.qt_app = QApplication(argv)
         self._configure_metadata()
 
         self.event_bus = EventBus()
@@ -22,7 +22,7 @@ class XenonApplication:
     def run(self) -> int:
         self.shell = Shell(self.event_bus)
         self.shell.show()
-        return self.qt.exec()
+        return self.qt_app.exec()
 
     def _configure_metadata(self) -> None:
         QCoreApplication.setApplicationName(APPLICATION_NAME)

@@ -1,6 +1,10 @@
 
 import pytest
 
+from threading import Event
+
+from PySide6.QtCore import QThread
+
 from xenon.core.events import EventBus
 from xenon.core.event_types import (
     TaskFinished,
