@@ -59,3 +59,7 @@ class FFmpegExecutionError(FFmpegError):
 
 class FFmpegCapabilityError(FFmpegError):
     """FFmpeg capability discovery failed."""
+
+
+class FFmpegVerificationError(FFmpegExecutionError):
+    """The generated media failed output verification."""

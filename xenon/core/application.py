@@ -9,6 +9,8 @@ from PySide6.QtWidgets import QApplication
 from xenon.core.events import EventBus
 from xenon.core.tasks import TaskManager
 from xenon.engines.ffprobe import FFprobeEngine
+from xenon.engines.ffmpeg import FFmpegEngine
+from xenon.services.conversion import ConversionService
 from xenon.gui.shell import Shell
 from xenon.gui.styles.stylesheet import apply_styles
 from xenon.metadata import (
@@ -19,6 +21,9 @@ from xenon.metadata import (
 from xenon.services.media_probe import MediaProbeService
 from xenon.services.ffmpeg_availability import (
     FFmpegAvailabilityService,
+)
+from xenon.services.ffmpeg_capabilities import (
+    FFmpegCapabilityService,
 )
 from xenon.tools.ffmpeg_locator import FFmpegLocator
 
@@ -53,12 +58,28 @@ class XenonApplication:
             )
         )
 
+        self._ffmpeg_capability_service = (
+            FFmpegCapabilityService(
+                event_bus=self.event_bus,
+                locator=self.ffmpeg_locator,
+            )
+        )
+
         self.ffprobe_engine = FFprobeEngine(
             self.ffmpeg_locator,
         )
 
         self.media_probe_service = MediaProbeService(
             engine=self.ffprobe_engine,
+            task_manager=self.task_manager,
+        )
+
+        self._ffmpeg_engine = FFmpegEngine(
+            self.ffmpeg_locator
+        )
+
+        self._conversion_service = ConversionService(
+            engine=self._ffmpeg_engine,
             task_manager=self.task_manager,
         )
 
@@ -69,7 +90,12 @@ class XenonApplication:
             event_bus=self.event_bus,
             task_manager=self.task_manager,
             media_probe_service=self.media_probe_service,
-            ffmpeg_availability_service=self._ffmpeg_availability_service,
+            ffmpeg_availability_service=(
+                self._ffmpeg_availability_service
+            ),
+            ffmpeg_capability_service=(
+                self._ffmpeg_capability_service
+            ),
         )
 
         self.shell.show()

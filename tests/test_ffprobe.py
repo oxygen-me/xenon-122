@@ -3,6 +3,7 @@
 import subprocess
 
 from unittest.mock import Mock
+from threading import Event
 
 import pytest
 
@@ -163,27 +164,35 @@ def test_cancellation_during_execution(
     media_file,
     process,
 ):
-    cancellation = Mock(
-        side_effect=[False, False, False, True],
-    )
+    cancellation = Event()
 
     process.poll.return_value = None
 
-    process.communicate.side_effect = [
-        subprocess.TimeoutExpired(
-            cmd="ffprobe",
-            timeout=0.1,
-        ),
-        ("", ""),
-    ]
+    def communicate(timeout=None):
+        if timeout is not None:
+            cancellation.set()
+
+            raise subprocess.TimeoutExpired(
+                cmd="ffprobe",
+                timeout=timeout,
+            )
+
+        return "", ""
+
+    process.communicate.side_effect = communicate
 
     with pytest.raises(OperationCancelledError):
         engine.probe_raw(
             media_file,
-            is_cancelled=cancellation,
+            is_cancelled=cancellation.is_set,
         )
 
     process.kill.assert_called_once()
+
+    assert process.communicate.call_count == 2
+
+    process.communicate.assert_any_call(timeout=0.1)
+    process.communicate.assert_called_with()
 
 
 def test_retries_after_communication_timeout(

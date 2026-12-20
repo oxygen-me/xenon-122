@@ -34,6 +34,8 @@ class FFmpegCommandBuilder:
             "-hide_banner",
             "-nostdin",
             "-y" if request.overwrite else "-n",
+            "-protocol_whitelist",
+            "file",
             "-i",
             str(request.input_path),
         ]

@@ -574,6 +574,17 @@ def create_stylesheet() -> str:
         QScrollArea#homeScrollArea > QWidget > QWidget {{
             background-color: {Colors.BACKGROUND};
         }}
+        
+        QWidget#conversionSection {{
+            background-color: {Colors.SURFACE};
+            border: 1px solid {Colors.BORDER};
+            border-radius: {Radius.PANEL}px;
+        }}
+
+        QScrollArea#convertScrollArea {{
+            border: none;
+            background-color: transparent;
+        }}
     """
 
 

@@ -30,25 +30,34 @@ from xenon.services.media_probe import MediaProbeService
 from xenon.services.ffmpeg_availability import (
     FFmpegAvailabilityService,
 )
+from xenon.services.ffmpeg_capabilities import (
+    FFmpegCapabilityService,
+)
 
 
 class Shell(QMainWindow):
     """Persistent application window and navigation host."""
 
     def __init__(
-        self,
-        event_bus: EventBus,
-        task_manager: TaskManager,
-        media_probe_service: MediaProbeService,
-        ffmpeg_availability_service: FFmpegAvailabilityService,
+            self,
+            event_bus: EventBus,
+            task_manager: TaskManager,
+            media_probe_service: MediaProbeService,
+            ffmpeg_availability_service: FFmpegAvailabilityService,
+            ffmpeg_capability_service: FFmpegCapabilityService | None = None,
     ) -> None:
         super().__init__()
 
         self._event_bus = event_bus
         self._task_manager = task_manager
         self._media_probe_service = media_probe_service
+
         self._ffmpeg_availability_service = (
             ffmpeg_availability_service
+        )
+
+        self._ffmpeg_capability_service = (
+            ffmpeg_capability_service
         )
 
         self._closing = False
@@ -337,7 +346,20 @@ class Shell(QMainWindow):
             )
         )
 
-        if not tasks_stopped or not discovery_stopped:
+        capabilities_stopped = True
+
+        if self._ffmpeg_capability_service is not None:
+            capabilities_stopped = (
+                self._ffmpeg_capability_service.shutdown(
+                    timeout=0
+                )
+            )
+
+        if not (
+                tasks_stopped
+                and discovery_stopped
+                and capabilities_stopped
+        ):
             event.ignore()
 
             if not self._shutdown_timer.isActive():

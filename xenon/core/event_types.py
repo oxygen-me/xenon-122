@@ -58,3 +58,8 @@ class TaskWorkerReleased(Event):
 @dataclass(frozen=True)
 class FFmpegAvailabilityChanged(Event):
     pass
+
+
+@dataclass(frozen=True)
+class FFmpegCapabilitiesChanged(Event):
+    pass

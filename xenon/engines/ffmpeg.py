@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import replace
 from time import monotonic
+from pathlib import Path
 
 from xenon.core.conversion import (
     ConversionRequest,
@@ -14,10 +15,23 @@ from xenon.core.conversion_execution_validation import (
 from xenon.core.conversion_validation import (
     validate_conversion_request,
 )
+from xenon.core.conversion_media_validation import (
+    validate_conversion_media,
+)
+from xenon.engines.ffprobe import FFprobeEngine
 from xenon.core.errors import (
     FFmpegNotFoundError,
     OperationCancelledError,
+    FFmpegExecutionError,
+    FFmpegVerificationError,
+    MediaProbeError,
+    ValidationError,
 )
+
+from xenon.core.conversion_output_validation import (
+    validate_conversion_output,
+)
+
 from xenon.engines.ffmpeg_capability_discovery import (
     FFmpegCapabilityDiscovery,
 )
@@ -36,13 +50,15 @@ from xenon.engines.ffmpeg_progress import (
 from xenon.tools.ffmpeg_locator import FFmpegLocator
 from xenon.tools.output_transaction import OutputTransaction
 
+from xenon.core.media import MediaInfo
+
 
 class FFmpegEngine:
     """Performs transactional media conversions."""
 
     def __init__(
-        self,
-        locator: FFmpegLocator,
+            self,
+            locator: FFmpegLocator,
     ) -> None:
         self._locator = locator
 
@@ -50,7 +66,12 @@ class FFmpegEngine:
             locator
         )
 
+        self._probe_engine = FFprobeEngine(
+            locator
+        )
+
         self._command_builder = FFmpegCommandBuilder()
+
         self._process_runner = FFmpegProcessRunner()
 
     def convert(
@@ -61,7 +82,7 @@ class FFmpegEngine:
         is_cancelled: Callable[[], bool] | None = None,
         on_progress: Callable[[float], None] | None = None,
     ) -> ConversionResult:
-        """Convert media and commit the resulting file."""
+        """Validate, execute and verify a media conversion."""
 
         started_at = monotonic()
 
@@ -80,7 +101,7 @@ class FFmpegEngine:
 
         if installation is None:
             raise FFmpegNotFoundError(
-                "No valid FFmpeg installation was found."
+                "FFmpeg is not available."
             )
 
         capabilities = self._discovery.discover_executable(
@@ -94,6 +115,22 @@ class FFmpegEngine:
         )
 
         self._check_cancellation(is_cancelled)
+
+        media = self._probe_engine.probe_executable(
+            installation.ffprobe_path,
+            request.input_path,
+            is_cancelled=is_cancelled,
+        )
+
+        self._check_cancellation(is_cancelled)
+
+        validate_conversion_media(
+            request,
+            media,
+        )
+
+        if duration is None:
+            duration = media.format.duration
 
         last_percentage = -1.0
 
@@ -139,7 +176,15 @@ class FFmpegEngine:
 
             self._check_cancellation(is_cancelled)
 
-            output_size = output.temporary_path.stat().st_size
+            output_size = self._verify_output(
+                installation.ffprobe_path,
+                output.temporary_path,
+                request,
+                media,
+                is_cancelled=is_cancelled,
+            )
+
+            self._check_cancellation(is_cancelled)
 
             destination = output.commit()
 
@@ -158,3 +203,56 @@ class FFmpegEngine:
             raise OperationCancelledError(
                 "Media conversion was cancelled."
             )
+
+    def _verify_output(
+        self,
+        executable: Path,
+        path: Path,
+        request: ConversionRequest,
+        source: MediaInfo,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> int:
+        """Inspect staged output before allowing it to commit."""
+
+        self._check_cancellation(is_cancelled)
+
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise FFmpegVerificationError(
+                    "FFmpeg did not produce a regular output file."
+                )
+
+            output_size = path.stat().st_size
+
+        except OSError as error:
+            raise FFmpegVerificationError(
+                "Unable to access the generated output file."
+            ) from error
+
+        if output_size <= 0:
+            raise FFmpegVerificationError(
+                "FFmpeg produced an empty output file."
+            )
+
+        try:
+            output = self._probe_engine.probe_executable(
+                executable,
+                path,
+                is_cancelled=is_cancelled,
+            )
+
+        except (MediaProbeError, ValidationError) as error:
+            raise FFmpegVerificationError(
+                f"Unable to inspect generated output: {error}"
+            ) from error
+
+        self._check_cancellation(is_cancelled)
+
+        validate_conversion_output(
+            request,
+            source,
+            output,
+        )
+
+        return output_size

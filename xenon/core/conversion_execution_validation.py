@@ -15,6 +15,7 @@ from xenon.core.ffmpeg_capabilities import (
     CodecType,
     FFmpegCapabilities,
 )
+from xenon.core.local_paths import validate_local_path
 
 
 def validate_conversion_execution(
@@ -47,10 +48,16 @@ def validate_conversion_execution(
 
 
 def _resolve_input(path: Path) -> Path:
+    validate_local_path(path)
+
     try:
-        resolved = path.expanduser().resolve(
-            strict=True
-        )
+        expanded = path.expanduser()
+
+        validate_local_path(expanded)
+
+        resolved = expanded.resolve(strict=True)
+
+        validate_local_path(resolved)
 
         if not resolved.is_file():
             raise ValidationError(
@@ -66,24 +73,32 @@ def _resolve_input(path: Path) -> Path:
 
 
 def _resolve_output(path: Path) -> Path:
+    validate_local_path(path)
+
     try:
         expanded = path.expanduser()
+
+        validate_local_path(expanded)
 
         if not expanded.name:
             raise ValidationError(
                 "An output filename is required."
             )
 
-        parent = expanded.parent.resolve(
-            strict=True
-        )
+        parent = expanded.parent.resolve(strict=True)
+
+        validate_local_path(parent)
 
         if not parent.is_dir():
             raise ValidationError(
                 f"Output directory is invalid: {parent}"
             )
 
-        return parent / expanded.name
+        resolved = parent / expanded.name
+
+        validate_local_path(resolved)
+
+        return resolved
 
     except (OSError, RuntimeError, ValueError) as error:
         raise ValidationError(
@@ -98,6 +113,9 @@ def validate_output_destination(
     overwrite: bool,
 ) -> None:
     """Validate the destination without modifying it."""
+
+    validate_local_path(input_path)
+    validate_local_path(output_path)
 
     try:
         if input_path == output_path:

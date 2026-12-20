@@ -505,3 +505,56 @@ def test_validation_does_not_create_output(
         request_model.input_path.read_bytes()
         == b"input media"
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        Path(r"\\server\share\input.mkv"),
+        Path(r"\\.\NUL"),
+        Path(r"C:input.mkv"),
+        Path("input.mkv:stream"),
+    ],
+)
+def test_unsupported_input_path(
+    request_model,
+    capabilities,
+    path,
+):
+    request = replace(
+        request_model,
+        input_path=path,
+    )
+
+    with pytest.raises(ValidationError):
+        validate_conversion_execution(
+            request,
+            capabilities,
+        )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        Path(r"\\server\share\output.mp4"),
+        Path(r"\\.\NUL"),
+        Path(r"C:output.mp4"),
+        Path("output.mp4:stream"),
+        Path("NUL.mp4"),
+    ],
+)
+def test_unsupported_output_path(
+    request_model,
+    capabilities,
+    path,
+):
+    request = replace(
+        request_model,
+        output_path=path,
+    )
+
+    with pytest.raises(ValidationError):
+        validate_conversion_execution(
+            request,
+            capabilities,
+        )

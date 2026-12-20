@@ -13,6 +13,12 @@ from xenon.core.errors import (
     OperationCancelledError,
     ValidationError,
 )
+from xenon.core.media import (
+    AudioStream,
+    MediaFormat,
+    MediaInfo,
+)
+from xenon.engines.ffprobe import FFprobeEngine
 from xenon.core.ffmpeg_capabilities import (
     FFmpegCapabilities,
     FormatCapability,
@@ -23,6 +29,33 @@ from xenon.tools.ffmpeg_locator import (
     FFmpegInstallation,
     FFmpegLocator,
 )
+
+
+@pytest.fixture(autouse=True)
+def mock_input_probe(monkeypatch):
+    probe = Mock(
+        return_value=MediaInfo(
+            format=MediaFormat(
+                filename="input.wav",
+                duration=10.0,
+            ),
+            streams=(
+                AudioStream(
+                    index=0,
+                    codec_type="audio",
+                    codec_name="pcm_s16le",
+                ),
+            ),
+        )
+    )
+
+    monkeypatch.setattr(
+        FFprobeEngine,
+        "probe_executable",
+        probe,
+    )
+
+    return probe
 
 
 @pytest.fixture
@@ -278,7 +311,25 @@ def test_monotonic_progress(engine, request_model):
     assert percentages == [0, 50, 80, 99]
 
 
-def test_unknown_duration(engine, request_model):
+def test_unknown_duration(
+    engine,
+    request_model,
+    mock_input_probe,
+):
+    mock_input_probe.return_value = MediaInfo(
+        format=MediaFormat(
+            filename="input.wav",
+            duration=None,
+        ),
+        streams=(
+            AudioStream(
+                index=0,
+                codec_type="audio",
+                codec_name="pcm_s16le",
+            ),
+        ),
+    )
+
     percentages = []
 
     def run(command, **kwargs):

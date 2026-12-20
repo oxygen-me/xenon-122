@@ -60,6 +60,8 @@ def test_default_command(
         "-hide_banner",
         "-nostdin",
         "-n",
+        "-protocol_whitelist",
+        "file",
         "-i",
         str(request_model.input_path),
         "-map",
@@ -712,6 +714,8 @@ def test_complete_conversion_command(
         "-hide_banner",
         "-nostdin",
         "-y",
+        "-protocol_whitelist",
+        "file",
         "-i",
         str(request.input_path),
         "-map",
@@ -743,3 +747,21 @@ def test_complete_conversion_command(
         "mp4",
         str(request.output_path),
     ]
+
+
+def test_local_file_protocol_whitelist():
+    request = ConversionRequest(
+        input_path=Path("input.mkv"),
+        output_path=Path("output.mp4"),
+    )
+
+    command = FFmpegCommandBuilder().build(
+        Path("ffmpeg.exe"),
+        request,
+    )
+
+    index = command.index("-protocol_whitelist")
+
+    assert command[index + 1] == "file"
+    assert index < command.index("-i")
+    assert command.count("-protocol_whitelist") == 1

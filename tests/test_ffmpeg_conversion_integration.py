@@ -14,8 +14,8 @@ from xenon.core.conversion import (
     VideoOptions,
 )
 from xenon.core.errors import (
-    FFmpegExecutionError,
     ValidationError,
+    FFprobeExecutionError,
 )
 from xenon.engines.ffmpeg import FFmpegEngine
 from xenon.engines.ffprobe import FFprobeEngine
@@ -238,7 +238,7 @@ def test_real_invalid_media(
         b"not valid media"
     )
 
-    with pytest.raises(FFmpegExecutionError):
+    with pytest.raises(FFprobeExecutionError):
         engine.convert(request_model)
 
     assert not request_model.output_path.exists()
@@ -261,7 +261,7 @@ def test_real_failed_overwrite(
         overwrite=True,
     )
 
-    with pytest.raises(FFmpegExecutionError):
+    with pytest.raises(FFprobeExecutionError):
         engine.convert(request)
 
     assert (
