@@ -74,3 +74,13 @@ class ConversionRequest:
 
     preserve_metadata: bool = True
     overwrite: bool = False
+
+
+@dataclass(frozen=True)
+class ConversionResult:
+    """Result of a successfully committed conversion."""
+
+    input_path: Path
+    output_path: Path
+    output_size: int
+    elapsed_time: float

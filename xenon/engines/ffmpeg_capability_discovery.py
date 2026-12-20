@@ -34,9 +34,9 @@ class FFmpegCapabilityDiscovery:
         self._locator = locator
 
     def discover(
-        self,
-        *,
-        is_cancelled: Callable[[], bool] | None = None,
+            self,
+            *,
+            is_cancelled: Callable[[], bool] | None = None,
     ) -> FFmpegCapabilities:
         """Discover the installed FFmpeg build's capabilities."""
 
@@ -51,7 +51,20 @@ class FFmpegCapabilityDiscovery:
                 "No valid FFmpeg installation was found."
             )
 
-        executable = installation.ffmpeg_path
+        return self.discover_executable(
+            installation.ffmpeg_path,
+            is_cancelled=is_cancelled,
+        )
+
+    def discover_executable(
+            self,
+            executable: Path,
+            *,
+            is_cancelled: Callable[[], bool] | None = None,
+    ) -> FFmpegCapabilities:
+        """Discover capabilities of a specific executable."""
+
+        self._check_cancellation(is_cancelled)
 
         encoders = parse_codecs(
             self._query(
