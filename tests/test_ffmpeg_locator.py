@@ -1,7 +1,17 @@
 
+import pytest
+
 from pathlib import Path
 
 from xenon.tools.ffmpeg_locator import FFmpegLocator
+
+@pytest.fixture(autouse=True)
+def mock_executable_validation(monkeypatch):
+    monkeypatch.setattr(
+        FFmpegLocator,
+        "_validate_executable",
+        staticmethod(lambda executable, expected_name: True),
+    )
 
 
 def create_installation(directory: Path) -> None:

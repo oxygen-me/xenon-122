@@ -1,6 +1,7 @@
 """FFmpeg installation directory."""
 
 import shutil
+import subprocess
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,15 +52,21 @@ class FFmpegLocator:
 
     @staticmethod
     def _validate_directory(
-        directory: Path,
-        source: str,
+            directory: Path,
+            source: str,
     ) -> FFmpegInstallation | None:
-        directory = directory.expanduser()
+        directory = directory.expanduser().resolve()
 
         ffmpeg_path = directory / "ffmpeg.exe"
         ffprobe_path = directory / "ffprobe.exe"
 
         if not ffmpeg_path.is_file() or not ffprobe_path.is_file():
+            return None
+
+        if not FFmpegLocator._validate_executable(ffmpeg_path, "ffmpeg"):
+            return None
+
+        if not FFmpegLocator._validate_executable(ffprobe_path, "ffprobe"):
             return None
 
         return FFmpegInstallation(
@@ -83,9 +90,31 @@ class FFmpegLocator:
         if ffmpeg_path.parent != ffprobe_path.parent:
             return None
 
-        return FFmpegInstallation(
+        return FFmpegLocator._validate_directory(
             directory=ffmpeg_path.parent,
-            ffmpeg_path=ffmpeg_path,
-            ffprobe_path=ffprobe_path,
             source="path",
+        )
+
+    @staticmethod
+    def _validate_executable(
+            executable: Path,
+            expected_name: str,
+    ) -> bool:
+        try:
+            result = subprocess.run(
+                [str(executable), "-version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+        return (
+                result.returncode == 0
+                and result.stdout.startswith(f"{expected_name} version ")
         )

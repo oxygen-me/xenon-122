@@ -30,16 +30,16 @@ class ConfigurationError(XenonError):
 
 
 class MediaProbeError(OperationError):
-    """Base error for media probing operations."""
+    """A media inspection operation failed."""
 
 
 class FFprobeNotFoundError(MediaProbeError):
-    """FFprobe executable could not be located."""
+    """No usable FFprobe installation was found."""
 
 
 class FFprobeExecutionError(MediaProbeError):
-    """FFprobe failed while processing a media file."""
+    """FFprobe failed to execute successfully."""
 
 
 class FFprobeParseError(MediaProbeError):
-    """FFprobe returned invalid or unexpected JSON data."""
+    """FFprobe returned invalid or unexpected output."""
