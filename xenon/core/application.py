@@ -1,16 +1,26 @@
 """xenon-122 application composition and lifecycle."""
 
+from pathlib import Path
+
+from platformdirs import user_data_dir
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QApplication
 
 from xenon.core.events import EventBus
 from xenon.core.tasks import TaskManager
+from xenon.engines.ffprobe import FFprobeEngine
 from xenon.gui.shell import Shell
+from xenon.gui.styles.stylesheet import apply_styles
 from xenon.metadata import (
     APPLICATION_NAME,
     ORGANIZATION_NAME,
     VERSION,
 )
+from xenon.services.media_probe import MediaProbeService
+from xenon.services.ffmpeg_availability import (
+    FFmpegAvailabilityService,
+)
+from xenon.tools.ffmpeg_locator import FFmpegLocator
 
 
 class XenonApplication:
@@ -18,8 +28,39 @@ class XenonApplication:
         self.qt_app = QApplication(argv)
         self._configure_metadata()
 
+        apply_styles(self.qt_app)
+
+        self.data_directory = Path(
+            user_data_dir(
+                APPLICATION_NAME,
+                ORGANIZATION_NAME,
+            )
+        )
+
         self.event_bus = EventBus()
         self.task_manager = TaskManager(self.event_bus)
+
+        self.ffmpeg_locator = FFmpegLocator(
+            managed_directory=(
+                self.data_directory / "tools" / "ffmpeg" / "bin"
+            ),
+        )
+
+        self._ffmpeg_availability_service = (
+            FFmpegAvailabilityService(
+                event_bus=self.event_bus,
+                locator=self.ffmpeg_locator,
+            )
+        )
+
+        self.ffprobe_engine = FFprobeEngine(
+            self.ffmpeg_locator,
+        )
+
+        self.media_probe_service = MediaProbeService(
+            engine=self.ffprobe_engine,
+            task_manager=self.task_manager,
+        )
 
         self.shell: Shell | None = None
 
@@ -27,7 +68,10 @@ class XenonApplication:
         self.shell = Shell(
             event_bus=self.event_bus,
             task_manager=self.task_manager,
+            media_probe_service=self.media_probe_service,
+            ffmpeg_availability_service=self._ffmpeg_availability_service,
         )
+
         self.shell.show()
 
         return self.qt_app.exec()

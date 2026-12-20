@@ -1,34 +1,361 @@
-"""Root xenon-122 window."""
+"""Root xenon-122 application window."""
 
-from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QMainWindow
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QMouseEvent, QShowEvent
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QMainWindow,
+    QVBoxLayout,
+    QWidget,
+)
 
 from xenon.core.events import EventBus
 from xenon.core.tasks import TaskManager
+from xenon.gui.components.sidebar import Sidebar
+from xenon.gui.components.status_bar import StatusBar
+from xenon.gui.components.title_bar import TitleBar
+from xenon.gui.components.workspace import Workspace
+from xenon.gui.navigation import PageId
+from xenon.gui.pages.home import HomePage
+from xenon.gui.pages.inspect import InspectPage
+from xenon.gui.pages.tasks import TasksPage
+from xenon.gui.platform.windows import (
+    enable_native_window_styles,
+    get_resize_edges,
+    start_window_resize,
+)
+from xenon.gui.styles.tokens import Dimensions
 from xenon.metadata import APPLICATION_NAME
+from xenon.services.media_probe import MediaProbeService
+from xenon.services.ffmpeg_availability import (
+    FFmpegAvailabilityService,
+)
 
 
 class Shell(QMainWindow):
+    """Persistent application window and navigation host."""
+
     def __init__(
         self,
         event_bus: EventBus,
         task_manager: TaskManager,
+        media_probe_service: MediaProbeService,
+        ffmpeg_availability_service: FFmpegAvailabilityService,
     ) -> None:
         super().__init__()
 
-        self.event_bus = event_bus
-        self.task_manager = task_manager
+        self._event_bus = event_bus
+        self._task_manager = task_manager
+        self._media_probe_service = media_probe_service
+        self._ffmpeg_availability_service = (
+            ffmpeg_availability_service
+        )
 
+        self._closing = False
+
+        self._shutdown_timer = QTimer(self)
+        self._shutdown_timer.setInterval(100)
+        self._shutdown_timer.timeout.connect(self.close)
+
+        self._configure_window()
+        self._build_ui()
+        self._connect_signals()
+        self._register_pages()
+
+    def _configure_window(self) -> None:
         self.setWindowTitle(APPLICATION_NAME)
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        workers_finished = self.task_manager.shutdown(timeout=5000)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
 
-        if workers_finished:
-            event.accept()
+        self.resize(
+            Dimensions.WINDOW_WIDTH,
+            Dimensions.WINDOW_HEIGHT,
+        )
+
+        self.setMinimumSize(
+            Dimensions.WINDOW_MIN_WIDTH,
+            Dimensions.WINDOW_MIN_HEIGHT,
+        )
+
+        self.setMouseTracking(True)
+
+    def _build_ui(self) -> None:
+        self._root = QWidget(self)
+        self._root.setObjectName("shellRoot")
+        self._root.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._root.setMouseTracking(True)
+        self._root.installEventFilter(self)
+
+        self._title_bar = TitleBar(self)
+
+        self._sidebar = Sidebar()
+        self._workspace = Workspace()
+
+        self._status_bar = StatusBar(
+            event_bus=self._event_bus,
+            task_manager=self._task_manager,
+        )
+
+        self._status_bar.set_tasks_available(False)
+
+        self._body = QWidget(self._root)
+
+        body_layout = QHBoxLayout(self._body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+
+        body_layout.addWidget(self._sidebar)
+        body_layout.addWidget(self._workspace, 1)
+
+        self._root_layout = QVBoxLayout(self._root)
+        self._root_layout.setSpacing(0)
+
+        self._root_layout.addWidget(self._title_bar)
+        self._root_layout.addWidget(self._body, 1)
+        self._root_layout.addWidget(self._status_bar)
+
+        self.setCentralWidget(self._root)
+
+        for widget in (
+                self._title_bar,
+                self._body,
+                self._status_bar,
+        ):
+            widget.setCursor(Qt.CursorShape.ArrowCursor)
+
+        self._update_window_margins()
+
+    def _connect_signals(self) -> None:
+        self._sidebar.page_requested.connect(
+            self.navigate
+        )
+
+        self._workspace.page_changed.connect(
+            self._sidebar.set_current_page
+        )
+
+        self._status_bar.tasks_requested.connect(
+            self._navigate_to_tasks
+        )
+
+    def _register_pages(self) -> None:
+        self._home_page = HomePage(
+            event_bus=self._event_bus,
+            task_manager=self._task_manager,
+            ffmpeg_availability_service=(
+                self._ffmpeg_availability_service
+            ),
+        )
+
+        self._home_page.page_requested.connect(
+            self.navigate
+        )
+
+        self.register_page(
+            PageId.HOME,
+            self._home_page,
+        )
+
+        self._inspect_page = InspectPage(
+            event_bus=self._event_bus,
+            task_manager=self._task_manager,
+            media_probe_service=self._media_probe_service,
+        )
+
+        self.register_page(
+            PageId.INSPECT,
+            self._inspect_page,
+        )
+
+        self._tasks_page = TasksPage(
+            event_bus=self._event_bus,
+            task_manager=self._task_manager,
+        )
+
+        self.register_page(
+            PageId.TASKS,
+            self._tasks_page,
+        )
+
+        self.navigate(PageId.HOME)
+
+    def register_page(
+        self,
+        page_id: PageId,
+        widget: QWidget,
+    ) -> None:
+        self._workspace.register_page(page_id, widget)
+
+        self._sidebar.set_page_available(
+            page_id,
+            True,
+        )
+
+        if page_id == PageId.TASKS:
+            self._status_bar.set_tasks_available(True)
+
+    def navigate(self, page_id: PageId) -> None:
+        if self._closing:
+            return
+
+        if not self._workspace.has_page(page_id):
+            return
+
+        self._workspace.navigate(page_id)
+
+    def _navigate_to_tasks(self) -> None:
+        self.navigate(PageId.TASKS)
+
+    def _update_window_margins(self) -> None:
+        margin = (
+            0
+            if self.isMaximized() or self.isFullScreen()
+            else Dimensions.WINDOW_RESIZE_MARGIN
+        )
+
+        self._root_layout.setContentsMargins(
+            margin,
+            margin,
+            margin,
+            margin,
+        )
+
+    def _resize_edges_at(
+        self,
+        event: QMouseEvent,
+    ) -> Qt.Edge:
+        if self.isMaximized() or self.isFullScreen():
+            return Qt.Edge(0)
+
+        position = self.mapFromGlobal(
+            event.globalPosition().toPoint()
+        )
+
+        return get_resize_edges(
+            position=position,
+            width=self.width(),
+            height=self.height(),
+            margin=Dimensions.WINDOW_RESIZE_MARGIN,
+        )
+
+    def mousePressEvent(
+        self,
+        event: QMouseEvent,
+    ) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            edges = self._resize_edges_at(event)
+
+            if edges and start_window_resize(self, edges):
+                event.accept()
+                return
+
+        super().mousePressEvent(event)
+
+    def _update_resize_cursor(
+            self,
+            event: QMouseEvent,
+    ) -> None:
+        edges = self._resize_edges_at(event)
+
+        top_left = Qt.Edge.TopEdge | Qt.Edge.LeftEdge
+        bottom_right = Qt.Edge.BottomEdge | Qt.Edge.RightEdge
+
+        top_right = Qt.Edge.TopEdge | Qt.Edge.RightEdge
+        bottom_left = Qt.Edge.BottomEdge | Qt.Edge.LeftEdge
+
+        if edges in (top_left, bottom_right):
+            cursor = Qt.CursorShape.SizeFDiagCursor
+
+        elif edges in (top_right, bottom_left):
+            cursor = Qt.CursorShape.SizeBDiagCursor
+
+        elif edges in (
+                Qt.Edge.LeftEdge,
+                Qt.Edge.RightEdge,
+        ):
+            cursor = Qt.CursorShape.SizeHorCursor
+
+        elif edges in (
+                Qt.Edge.TopEdge,
+                Qt.Edge.BottomEdge,
+        ):
+            cursor = Qt.CursorShape.SizeVerCursor
+
         else:
-            event.ignore()
-            self.statusBar().showMessage(
-                "Background tasks are still running. "
-                "Wait for them to finish before closing."
+            self._root.unsetCursor()
+            return
+
+        self._root.setCursor(cursor)
+
+    def eventFilter(
+            self,
+            watched: QObject,
+            event: QEvent,
+    ) -> bool:
+        if watched is getattr(self, "_root", None):
+            if event.type() == QEvent.Type.MouseMove:
+                self._update_resize_cursor(event)
+
+            elif event.type() == QEvent.Type.Leave:
+                self._root.unsetCursor()
+
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:
+        if hasattr(self, "_root_layout"):
+            self._update_window_margins()
+
+        super().resizeEvent(event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._closing:
+            self._closing = True
+
+            self._sidebar.setEnabled(False)
+            self._workspace.setEnabled(False)
+
+            self._status_bar.set_message(
+                "shutting down..."
             )
+
+            self._status_bar.set_tasks_available(False)
+
+        tasks_stopped = self._task_manager.shutdown(
+            timeout=0
+        )
+
+        discovery_stopped = (
+            self._ffmpeg_availability_service.shutdown(
+                timeout=0
+            )
+        )
+
+        if not tasks_stopped or not discovery_stopped:
+            event.ignore()
+
+            if not self._shutdown_timer.isActive():
+                self._shutdown_timer.start()
+
+            return
+
+        self._shutdown_timer.stop()
+
+        self._inspect_page.dispose()
+        self._tasks_page.dispose()
+        self._home_page.dispose()
+
+        self._status_bar.dispose()
+
+        super().closeEvent(event)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+
+        enable_native_window_styles(self)

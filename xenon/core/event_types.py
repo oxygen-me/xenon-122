@@ -38,3 +38,23 @@ class TaskFinished(Event):
     task_id: str
     status: str
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class TaskRegistered(Event):
+    task_id: str
+
+
+@dataclass(frozen=True)
+class TaskRemoved(Event):
+    task_id: str
+
+
+@dataclass(frozen=True)
+class TaskWorkerReleased(Event):
+    task_id: str
+
+
+@dataclass(frozen=True)
+class FFmpegAvailabilityChanged(Event):
+    pass

@@ -1,28 +1,24 @@
 
+from pathlib import Path
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
-from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer, QThread
+from PySide6.QtCore import QEventLoop, QTimer, QThread
 
+from xenon.core.errors import FFprobeExecutionError
 from xenon.core.events import EventBus
 from xenon.core.event_types import (
     TaskFinished,
     TaskProgressChanged,
+    TaskWorkerReleased,
 )
+from xenon.engines.ffprobe import FFprobeEngine
+from xenon.core.media import MediaFormat, MediaInfo
+from xenon.services.media_probe import MediaProbeService
 from xenon.core.tasks import TaskManager, TaskStatus, Task
 from xenon.core.workers import TaskContext
-
-
-@pytest.fixture(scope="session")
-def qt_app():
-    app = QCoreApplication.instance()
-
-    if app is None:
-        app = QCoreApplication([])
-
-    return app
-
 
 def wait_for_task(task, qt_app, timeout=3000):
     loop = QEventLoop()
@@ -197,3 +193,115 @@ def test_manager_rejects_calls_from_another_thread(qt_app):
 
     assert len(errors) == 1
     assert "owning thread" in errors[0]
+
+
+def test_media_probe_background_completion(qt_app):
+    manager = TaskManager(EventBus())
+
+    expected = MediaInfo(
+        format=MediaFormat(
+            filename="example.wav",
+            duration=1.0,
+        ),
+        streams=(),
+    )
+
+    engine = Mock(spec=FFprobeEngine)
+    engine.probe.return_value = expected
+
+    service = MediaProbeService(engine, manager)
+
+    task = service.submit(Path("example.wav"))
+
+    assert wait_for_task(task, qt_app)
+    assert task.status == TaskStatus.COMPLETED
+    assert task.result is expected
+
+
+def test_media_probe_background_failure(qt_app):
+    manager = TaskManager(EventBus())
+
+    engine = Mock(spec=FFprobeEngine)
+    engine.probe.side_effect = FFprobeExecutionError(
+        "Invalid media file."
+    )
+
+    service = MediaProbeService(engine, manager)
+
+    task = service.submit(Path("invalid.wav"))
+
+    assert wait_for_task(task, qt_app)
+    assert task.status == TaskStatus.FAILED
+    assert task.error == "Invalid media file."
+
+
+def test_worker_release_event(qt_app):
+    event_bus = EventBus()
+    manager = TaskManager(event_bus)
+
+    received = []
+
+    event_bus.subscribe(
+        TaskWorkerReleased,
+        received.append,
+    )
+
+    try:
+        task = manager.submit(
+            "example",
+            lambda context: "result",
+        )
+
+        wait_for_task(task, qt_app)
+
+        assert manager.shutdown(timeout=3000)
+
+        qt_app.processEvents()
+
+        assert len(received) == 1
+        assert received[0].task_id == task.id
+
+        assert manager.can_remove(task.id)
+
+    finally:
+        manager.shutdown()
+
+
+def test_removal_eligibility_during_worker_cleanup(
+    qt_app,
+):
+    event_bus = EventBus()
+    manager = TaskManager(event_bus)
+
+    eligibility = []
+
+    event_bus.subscribe(
+        TaskFinished,
+        lambda event: eligibility.append(
+            manager.can_remove(event.task_id)
+        ),
+    )
+
+    event_bus.subscribe(
+        TaskWorkerReleased,
+        lambda event: eligibility.append(
+            manager.can_remove(event.task_id)
+        ),
+    )
+
+    try:
+        task = manager.submit(
+            "example",
+            lambda context: "result",
+        )
+
+        wait_for_task(task, qt_app)
+
+        assert manager.shutdown(timeout=3000)
+
+        qt_app.processEvents()
+
+        assert eligibility == [False, True]
+
+    finally:
+        manager.shutdown()

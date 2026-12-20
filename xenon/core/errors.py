@@ -43,3 +43,19 @@ class FFprobeExecutionError(MediaProbeError):
 
 class FFprobeParseError(MediaProbeError):
     """FFprobe returned invalid or unexpected output."""
+
+
+class FFmpegError(ExternalToolError):
+    """Base error for FFmpeg operations."""
+
+
+class FFmpegNotFoundError(FFmpegError):
+    """No valid FFmpeg installation was found."""
+
+
+class FFmpegExecutionError(FFmpegError):
+    """FFmpeg execution failed."""
+
+
+class FFmpegCapabilityError(FFmpegError):
+    """FFmpeg capability discovery failed."""

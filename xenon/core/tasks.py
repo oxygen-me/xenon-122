@@ -15,7 +15,10 @@ from xenon.core.event_types import (
     TaskFinished,
     TaskProgressChanged,
     TaskStarted,
-    TaskStateChanged
+    TaskStateChanged,
+    TaskRegistered,
+    TaskRemoved,
+    TaskWorkerReleased,
 )
 from xenon.core.workers import TaskWorker
 
@@ -165,6 +168,9 @@ class TaskManager(QObject):
             raise ValueError(f"Task already registered: {task.id}")
 
         self._tasks[task.id] = task
+        self._event_bus.publish(
+            TaskRegistered(task_id=task.id)
+        )
 
     def get(self, task_id: str) -> Task | None:
         return self._tasks.get(task_id)
@@ -185,7 +191,13 @@ class TaskManager(QObject):
         if task_id in self._workers:
             raise RuntimeError("Cannot remove a task while its worker is active.")
 
-        return self._tasks.pop(task_id)
+        removed = self._tasks.pop(task_id)
+
+        self._event_bus.publish(
+            TaskRemoved(task_id=task_id)
+        )
+
+        return removed
 
     def submit(
         self,
@@ -372,8 +384,13 @@ class TaskManager(QObject):
             )
 
     def _cleanup_worker(self, task_id: str) -> None:
-        self._workers.pop(task_id, None)
+        worker = self._workers.pop(task_id, None)
         self._cancellation_events.pop(task_id, None)
+
+        if worker is not None:
+            self._event_bus.publish(
+                TaskWorkerReleased(task_id=task_id)
+            )
 
     @Slot(str, float)
     def _on_worker_progress(
@@ -428,3 +445,14 @@ class TaskManager(QObject):
     @Slot(str)
     def _on_worker_finished(self, task_id: str) -> None:
         self._cleanup_worker(task_id)
+
+    def can_remove(self, task_id: str) -> bool:
+        """Return whether a task can safely be removed."""
+
+        task = self.get(task_id)
+
+        return (
+                task is not None
+                and task.is_finished
+                and task_id not in self._workers
+        )
