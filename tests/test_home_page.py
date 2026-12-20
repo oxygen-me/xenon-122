@@ -214,16 +214,16 @@ def test_inspect_navigation(home_page):
     assert received == [PageId.INSPECT]
 
 
-def test_tasks_navigation(home_page):
+def test_convert_navigation(home_page):
     page, _ = home_page
 
     received = []
 
     page.page_requested.connect(received.append)
 
-    page._tasks_button.click()
+    page._convert_button.click()
 
-    assert received == [PageId.TASKS]
+    assert received == [PageId.CONVERT]
 
 
 def test_view_all_navigation(home_page):
@@ -307,3 +307,32 @@ def test_dispose(home_page):
         not subscription.active
         for subscription in page._subscriptions
     )
+
+
+def test_conversion_quick_action_text(home_page):
+    page, _ = home_page
+
+    assert page._convert_button.text() == "convert media"
+
+
+def test_conversion_quick_action_enabled(home_page):
+    page, _ = home_page
+
+    assert page._convert_button.isEnabled()
+
+
+def test_quick_actions(home_page):
+    page, _ = home_page
+
+    from PySide6.QtWidgets import QPushButton
+
+    actions = {
+        button.text()
+        for button in page.findChildren(QPushButton)
+        if button.property("homeAction")
+    }
+
+    assert actions == {
+        "inspect media",
+        "convert media",
+    }

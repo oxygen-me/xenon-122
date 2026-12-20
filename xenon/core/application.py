@@ -96,9 +96,12 @@ class XenonApplication:
             ffmpeg_capability_service=(
                 self._ffmpeg_capability_service
             ),
+            conversion_service=self._conversion_service,
         )
 
         self.shell.show()
+
+        self._ffmpeg_availability_service.check()
 
         return self.qt_app.exec()
 

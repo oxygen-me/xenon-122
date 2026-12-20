@@ -113,18 +113,18 @@ class HomePage(QWidget):
             PageId.INSPECT,
         )
 
-        self._tasks_button = self._create_action(
-            "view tasks",
-            "Monitor background operations.",
-            "tasks",
-            PageId.TASKS,
+        self._convert_button = self._create_action(
+            "convert media",
+            "Convert media formats and configure output streams.",
+            "convert",
+            PageId.CONVERT,
         )
 
         actions = QHBoxLayout()
         actions.setSpacing(Spacing.MD)
 
         actions.addWidget(self._inspect_button, 1)
-        actions.addWidget(self._tasks_button, 1)
+        actions.addWidget(self._convert_button, 1)
 
         recent_heading = QLabel("recent activity")
 
@@ -240,7 +240,6 @@ class HomePage(QWidget):
         scroll_area = QScrollArea(self)
 
         scroll_area.setObjectName("homeScrollArea")
-
         scroll_area.setWidgetResizable(True)
 
         scroll_area.setHorizontalScrollBarPolicy(

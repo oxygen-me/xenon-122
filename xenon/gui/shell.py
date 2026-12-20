@@ -34,6 +34,9 @@ from xenon.services.ffmpeg_capabilities import (
     FFmpegCapabilityService,
 )
 
+from xenon.gui.pages.convert import ConvertPage
+from xenon.services.conversion import ConversionService
+
 
 class Shell(QMainWindow):
     """Persistent application window and navigation host."""
@@ -44,7 +47,8 @@ class Shell(QMainWindow):
             task_manager: TaskManager,
             media_probe_service: MediaProbeService,
             ffmpeg_availability_service: FFmpegAvailabilityService,
-            ffmpeg_capability_service: FFmpegCapabilityService | None = None,
+            ffmpeg_capability_service: FFmpegCapabilityService,
+            conversion_service: ConversionService,
     ) -> None:
         super().__init__()
 
@@ -59,6 +63,8 @@ class Shell(QMainWindow):
         self._ffmpeg_capability_service = (
             ffmpeg_capability_service
         )
+
+        self._conversion_service = conversion_service
 
         self._closing = False
 
@@ -183,6 +189,20 @@ class Shell(QMainWindow):
             self._inspect_page,
         )
 
+        self._convert_page = ConvertPage(
+            event_bus=self._event_bus,
+            task_manager=self._task_manager,
+            capability_service=(
+                self._ffmpeg_capability_service
+            ),
+            conversion_service=self._conversion_service,
+        )
+
+        self.register_page(
+            PageId.CONVERT,
+            self._convert_page,
+        )
+
         self._tasks_page = TasksPage(
             event_bus=self._event_bus,
             task_manager=self._task_manager,
@@ -218,6 +238,9 @@ class Shell(QMainWindow):
             return
 
         self._workspace.navigate(page_id)
+
+        if page_id == PageId.CONVERT:
+            self._ffmpeg_capability_service.check()
 
     def _navigate_to_tasks(self) -> None:
         self.navigate(PageId.TASKS)
@@ -346,14 +369,11 @@ class Shell(QMainWindow):
             )
         )
 
-        capabilities_stopped = True
-
-        if self._ffmpeg_capability_service is not None:
-            capabilities_stopped = (
-                self._ffmpeg_capability_service.shutdown(
-                    timeout=0
-                )
+        capabilities_stopped = (
+            self._ffmpeg_capability_service.shutdown(
+                timeout=0
             )
+        )
 
         if not (
                 tasks_stopped
@@ -370,6 +390,7 @@ class Shell(QMainWindow):
         self._shutdown_timer.stop()
 
         self._inspect_page.dispose()
+        self._convert_page.dispose()
         self._tasks_page.dispose()
         self._home_page.dispose()
 

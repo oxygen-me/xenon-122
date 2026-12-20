@@ -1,0 +1,416 @@
+"""Tests for application shell integration."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from PySide6.QtGui import QCloseEvent
+
+from xenon.core.capability_availability import (
+    FFmpegCapabilityAvailability,
+)
+from xenon.core.events import EventBus
+from xenon.core.tasks import Task, TaskManager
+from xenon.core.tool_availability import FFmpegAvailability
+from xenon.gui.navigation import PageId
+from xenon.gui.pages.convert import ConvertPage
+from xenon.gui.shell import Shell
+from xenon.services.conversion import ConversionService
+from xenon.services.ffmpeg_availability import (
+    FFmpegAvailabilityService,
+)
+from xenon.services.ffmpeg_capabilities import (
+    FFmpegCapabilityService,
+)
+from xenon.services.media_probe import MediaProbeService
+
+
+@pytest.fixture
+def shell_context(qt_app):
+    event_bus = EventBus()
+    manager = TaskManager(event_bus)
+
+    media_probe_service = Mock(
+        spec=MediaProbeService
+    )
+
+    availability_service = Mock(
+        spec=FFmpegAvailabilityService
+    )
+
+    availability_service.availability = (
+        FFmpegAvailability()
+    )
+
+    availability_service.shutdown.return_value = True
+
+    capability_service = Mock(
+        spec=FFmpegCapabilityService
+    )
+
+    capability_service.availability = (
+        FFmpegCapabilityAvailability()
+    )
+
+    capability_service.shutdown.return_value = True
+
+    conversion_service = Mock(
+        spec=ConversionService
+    )
+
+    shell = Shell(
+        event_bus=event_bus,
+        task_manager=manager,
+        media_probe_service=media_probe_service,
+        ffmpeg_availability_service=availability_service,
+        ffmpeg_capability_service=capability_service,
+        conversion_service=conversion_service,
+    )
+
+    yield (
+        shell,
+        manager,
+        availability_service,
+        capability_service,
+        conversion_service,
+    )
+
+    availability_service.shutdown.side_effect = None
+    availability_service.shutdown.return_value = True
+
+    capability_service.shutdown.side_effect = None
+    capability_service.shutdown.return_value = True
+
+    shell.close()
+    shell.deleteLater()
+
+    manager.shutdown()
+
+
+def test_conversion_page_registered(shell_context):
+    shell, *_ = shell_context
+
+    assert shell._workspace.has_page(PageId.CONVERT)
+
+
+def test_registered_conversion_page_type(shell_context):
+    shell, *_ = shell_context
+
+    assert isinstance(
+        shell._convert_page,
+        ConvertPage,
+    )
+
+
+def test_conversion_service_injected(shell_context):
+    shell, _, _, _, service = shell_context
+
+    assert (
+        shell._convert_page._conversion_service
+        is service
+    )
+
+
+def test_capability_service_injected(shell_context):
+    shell, _, _, service, _ = shell_context
+
+    assert (
+        shell._convert_page._capability_service
+        is service
+    )
+
+
+def test_task_manager_shared(shell_context):
+    shell, manager, *_ = shell_context
+
+    assert (
+        shell._convert_page._task_manager
+        is manager
+    )
+
+
+def test_existing_pages_remain_registered(shell_context):
+    shell, *_ = shell_context
+
+    for page_id in (
+        PageId.HOME,
+        PageId.INSPECT,
+        PageId.TASKS,
+    ):
+        assert shell._workspace.has_page(page_id)
+
+
+def test_unimplemented_pages_not_registered(shell_context):
+    shell, *_ = shell_context
+
+    for page_id in (
+        PageId.DOWNLOAD,
+        PageId.LIBRARY,
+        PageId.SETTINGS,
+    ):
+        assert not shell._workspace.has_page(page_id)
+
+
+def test_capability_discovery_is_lazy(shell_context):
+    _, _, _, service, _ = shell_context
+
+    service.check.assert_not_called()
+    service.refresh.assert_not_called()
+
+
+def test_conversion_navigation_checks_capabilities(
+    shell_context,
+):
+    shell, _, _, service, _ = shell_context
+
+    shell.navigate(PageId.CONVERT)
+
+    service.check.assert_called_once_with()
+
+
+def test_home_navigation_does_not_check_capabilities(
+    shell_context,
+):
+    shell, _, _, service, _ = shell_context
+
+    shell.navigate(PageId.HOME)
+
+    service.check.assert_not_called()
+
+
+def test_inspect_navigation_does_not_check_capabilities(
+    shell_context,
+):
+    shell, _, _, service, _ = shell_context
+
+    shell.navigate(PageId.INSPECT)
+
+    service.check.assert_not_called()
+
+
+def test_home_conversion_quick_action(shell_context):
+    shell, _, _, service, _ = shell_context
+
+    shell._home_page._convert_button.click()
+
+    service.check.assert_called_once_with()
+
+
+def test_sidebar_conversion_navigation(shell_context):
+    shell, _, _, service, _ = shell_context
+
+    shell._sidebar.page_requested.emit(
+        PageId.CONVERT
+    )
+
+    service.check.assert_called_once_with()
+
+
+def test_conversion_page_persists_across_navigation(
+    shell_context,
+    tmp_path,
+):
+    shell, *_ = shell_context
+
+    page = shell._convert_page
+
+    path = tmp_path / "input.mkv"
+    path.write_bytes(b"media")
+
+    shell.navigate(PageId.CONVERT)
+
+    page.select_file(path)
+
+    shell.navigate(PageId.HOME)
+    shell.navigate(PageId.CONVERT)
+
+    assert shell._convert_page is page
+    assert page.input_path == path.resolve()
+
+
+def test_unregistered_navigation_ignored(shell_context):
+    shell, _, _, service, _ = shell_context
+
+    shell.navigate(PageId.DOWNLOAD)
+
+    service.check.assert_not_called()
+
+
+def test_shutdown_stops_availability_service(
+    shell_context,
+):
+    shell, _, service, _, _ = shell_context
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    service.shutdown.assert_called_once_with(
+        timeout=0
+    )
+
+    assert event.isAccepted()
+
+
+def test_shutdown_stops_capability_service(
+    shell_context,
+):
+    shell, _, _, service, _ = shell_context
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    service.shutdown.assert_called_once_with(
+        timeout=0
+    )
+
+    assert event.isAccepted()
+
+
+def test_shutdown_disposes_conversion_page(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    subscriptions = (
+        shell._convert_page._task_subscriptions
+    )
+
+    capability_subscription = (
+        shell._convert_page._capability_subscription
+    )
+
+    shell.closeEvent(QCloseEvent())
+
+    assert all(
+        not subscription.active
+        for subscription in subscriptions
+    )
+
+    assert not capability_subscription.active
+
+
+def test_shutdown_waits_for_capability_discovery(
+    shell_context,
+):
+    shell, _, _, service, _ = shell_context
+
+    service.shutdown.return_value = False
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    assert not event.isAccepted()
+    assert shell._shutdown_timer.isActive()
+    assert shell._closing
+
+
+def test_shutdown_completes_after_discovery_stops(
+    shell_context,
+):
+    shell, _, _, service, _ = shell_context
+
+    service.shutdown.side_effect = [
+        False,
+        True,
+    ]
+
+    first = QCloseEvent()
+    second = QCloseEvent()
+
+    shell.closeEvent(first)
+    shell.closeEvent(second)
+
+    assert not first.isAccepted()
+    assert second.isAccepted()
+
+    assert not shell._shutdown_timer.isActive()
+
+
+def test_shutdown_attempts_both_discovery_services(
+    shell_context,
+):
+    (
+        shell,
+        _,
+        availability_service,
+        capability_service,
+        _,
+    ) = shell_context
+
+    availability_service.shutdown.return_value = False
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    availability_service.shutdown.assert_called_once_with(
+        timeout=0
+    )
+
+    capability_service.shutdown.assert_called_once_with(
+        timeout=0
+    )
+
+    assert not event.isAccepted()
+
+
+def test_shutdown_defers_page_disposal(shell_context):
+    shell, _, _, service, _ = shell_context
+
+    service.shutdown.return_value = False
+
+    subscriptions = (
+        shell._convert_page._task_subscriptions
+    )
+
+    shell.closeEvent(QCloseEvent())
+
+    assert all(
+        subscription.active
+        for subscription in subscriptions
+    )
+
+
+def test_navigation_blocked_during_shutdown(
+    shell_context,
+):
+    shell, _, _, service, _ = shell_context
+
+    service.shutdown.return_value = False
+
+    shell.closeEvent(QCloseEvent())
+
+    shell.navigate(PageId.CONVERT)
+
+    service.check.assert_not_called()
+
+
+def test_shutdown_disables_navigation(shell_context):
+    shell, *_ = shell_context
+
+    shell.closeEvent(QCloseEvent())
+
+    assert not shell._sidebar.isEnabled()
+    assert not shell._workspace.isEnabled()
+
+
+def test_conversion_task_updates_home_metrics(
+    shell_context,
+    tmp_path,
+):
+    shell, manager, _, _, _ = shell_context
+
+    task = Task(name="Convert input.mkv")
+
+    manager.register(task)
+    manager.start(task.id)
+
+    assert shell._home_page._active_card.value == "1"
+
+    manager.complete(task.id)
+
+    assert shell._home_page._active_card.value == "0"
+    assert shell._home_page._completed_card.value == "1"
