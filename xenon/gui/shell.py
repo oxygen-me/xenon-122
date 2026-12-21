@@ -34,6 +34,10 @@ from xenon.services.ffmpeg_capabilities import (
     FFmpegCapabilityService,
 )
 
+from xenon.services.ytdlp_availability import (
+    YtDlpAvailabilityService,
+)
+
 from xenon.gui.pages.convert import ConvertPage
 from xenon.services.conversion import ConversionService
 
@@ -49,6 +53,7 @@ class Shell(QMainWindow):
             ffmpeg_availability_service: FFmpegAvailabilityService,
             ffmpeg_capability_service: FFmpegCapabilityService,
             conversion_service: ConversionService,
+            ytdlp_availability_service: YtDlpAvailabilityService,
     ) -> None:
         super().__init__()
 
@@ -66,6 +71,10 @@ class Shell(QMainWindow):
 
         self._conversion_service = conversion_service
 
+        self._ytdlp_availability_service = (
+            ytdlp_availability_service
+        )
+
         self._closing = False
 
         self._shutdown_timer = QTimer(self)
@@ -76,7 +85,6 @@ class Shell(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._register_pages()
-
     def _configure_window(self) -> None:
         self.setWindowTitle(APPLICATION_NAME)
 
@@ -364,7 +372,7 @@ class Shell(QMainWindow):
             timeout=0
         )
 
-        discovery_stopped = (
+        ffmpeg_discovery_stopped = (
             self._ffmpeg_availability_service.shutdown(
                 timeout=0
             )
@@ -376,10 +384,17 @@ class Shell(QMainWindow):
             )
         )
 
+        ytdlp_discovery_stopped = (
+            self._ytdlp_availability_service.shutdown(
+                timeout=0
+            )
+        )
+
         if not (
                 tasks_stopped
-                and discovery_stopped
+                and ffmpeg_discovery_stopped
                 and capabilities_stopped
+                and ytdlp_discovery_stopped
         ):
             event.ignore()
 

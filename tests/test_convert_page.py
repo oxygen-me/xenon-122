@@ -818,3 +818,475 @@ def test_build_request_does_not_create_output(
     request = page.build_request()
 
     assert not request.output_path.exists()
+
+
+def test_configuration_snapshot_stable(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    assert (
+        page._configuration_snapshot()
+        == page._configuration_snapshot()
+    )
+
+
+def test_configuration_snapshot_tracks_metadata(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    previous = page._configuration_snapshot()
+
+    page._preserve_metadata.setChecked(False)
+
+    assert (
+        page._configuration_snapshot()
+        != previous
+    )
+
+
+def test_configuration_snapshot_tracks_destination(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    previous = page._configuration_snapshot()
+
+    page.set_output_path(
+        tmp_path / "custom.mp4"
+    )
+
+    assert (
+        page._configuration_snapshot()
+        != previous
+    )
+
+
+def test_configuration_snapshot_tracks_stream_mode(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    previous = page._configuration_snapshot()
+
+    page._video_panel.set_mode(
+        StreamMode.DISCARD
+    )
+
+    assert (
+        page._configuration_snapshot()
+        != previous
+    )
+
+
+def test_configuration_snapshot_ignores_inactive_bitrate(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    page._video_panel.set_mode(
+        StreamMode.COPY
+    )
+
+    previous = page._configuration_snapshot()
+
+    page._video_panel._bit_rate.setValue(2500)
+
+    assert (
+        page._configuration_snapshot()
+        == previous
+    )
+
+
+def test_configuration_snapshot_tracks_active_bitrate(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    page._video_panel.set_mode(
+        StreamMode.ENCODE
+    )
+
+    page._video_panel.set_encoder("libx264")
+
+    previous = page._configuration_snapshot()
+
+    page._video_panel._bit_rate.setValue(2500)
+
+    assert (
+        page._configuration_snapshot()
+        != previous
+    )
+
+
+def test_configuration_snapshot_without_container(page):
+    page._container_combo.setCurrentIndex(-1)
+
+    snapshot = page._configuration_snapshot()
+
+    assert snapshot[2] is None
+
+
+def test_new_input_resets_video_parameters(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    panel = page._video_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel.set_encoder("libx265")
+
+    panel._quality.setValue(24)
+    panel._preset_combo.setCurrentText("slow")
+
+    panel._width.setValue(1280)
+    panel._height.setValue(720)
+    panel._frame_rate.setValue(30)
+
+    another = tmp_path / "another.mkv"
+    another.write_bytes(b"another")
+
+    page.select_file(another)
+
+    assert panel.mode == StreamMode.COPY
+
+    panel.set_mode(StreamMode.ENCODE)
+
+    assert panel.options() == VideoOptions(
+        mode=StreamMode.ENCODE,
+        encoder="libx264",
+    )
+
+
+def test_new_input_resets_audio_parameters(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    panel = page._audio_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel.set_encoder("libmp3lame")
+
+    panel._bit_rate.setValue(192)
+    panel._sample_rate.setValue(48_000)
+    panel._channels.setValue(2)
+
+    another = tmp_path / "another.mkv"
+    another.write_bytes(b"another")
+
+    page.select_file(another)
+
+    assert panel.mode == StreamMode.COPY
+
+    panel.set_mode(StreamMode.ENCODE)
+
+    assert panel.options() == AudioOptions(
+        mode=StreamMode.ENCODE,
+        encoder="aac",
+    )
+
+
+def test_new_input_resets_subtitle_mode(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    page._subtitle_panel.set_mode(
+        StreamMode.DISCARD
+    )
+
+    another = tmp_path / "another.mkv"
+    another.write_bytes(b"another")
+
+    page.select_file(another)
+
+    assert (
+        page._subtitle_panel.mode
+        == StreamMode.COPY
+    )
+
+
+def test_new_input_preserves_container(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    select_container(page, ".webm")
+
+    another = tmp_path / "another.mkv"
+    another.write_bytes(b"another")
+
+    page.select_file(another)
+
+    assert page.container.extension == ".webm"
+
+
+def test_new_input_preserves_metadata_preference(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    page._preserve_metadata.setChecked(False)
+
+    another = tmp_path / "another.mkv"
+    another.write_bytes(b"another")
+
+    page.select_file(another)
+
+    assert not page._preserve_metadata.isChecked()
+
+
+def test_invalid_input_preserves_stream_configuration(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    panel = page._video_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel.set_encoder("libx265")
+    panel._quality.setValue(24)
+
+    previous = page._configuration_snapshot()
+
+    with pytest.raises(ValidationError):
+        page.select_file(
+            tmp_path / "missing.mkv"
+        )
+
+    assert (
+        page._configuration_snapshot()
+        == previous
+    )
+
+
+def test_reselecting_input_resets_parameters(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    panel = page._audio_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel._bit_rate.setValue(192)
+
+    page.select_file(input_path)
+
+    panel.set_mode(StreamMode.ENCODE)
+
+    assert panel.options().bit_rate is None
+
+
+def test_select_input_emits_configuration_once(
+    page,
+    input_path,
+):
+    callback = Mock()
+
+    page.configuration_changed.connect(callback)
+
+    page.select_file(input_path)
+
+    callback.assert_called_once_with()
+
+
+def test_select_input_updates_controls_once(
+    page,
+    input_path,
+    monkeypatch,
+):
+    update = Mock(wraps=page._update_controls)
+
+    monkeypatch.setattr(
+        page,
+        "_update_controls",
+        update,
+    )
+
+    page.select_file(input_path)
+
+    update.assert_called_once_with()
+
+
+def test_destination_emits_configuration_once(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    callback = Mock()
+
+    page.configuration_changed.connect(callback)
+
+    page.set_output_path(
+        tmp_path / "custom.mp4"
+    )
+
+    callback.assert_called_once_with()
+
+
+def test_destination_updates_controls_once(
+    page,
+    input_path,
+    tmp_path,
+    monkeypatch,
+):
+    page.select_file(input_path)
+
+    update = Mock(wraps=page._update_controls)
+
+    monkeypatch.setattr(
+        page,
+        "_update_controls",
+        update,
+    )
+
+    page.set_output_path(
+        tmp_path / "custom.mp4"
+    )
+
+    update.assert_called_once_with()
+
+
+def test_container_emits_configuration_once(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    callback = Mock()
+
+    page.configuration_changed.connect(callback)
+
+    select_container(page, ".webm")
+
+    callback.assert_called_once_with()
+
+
+def test_container_updates_controls_once(
+    page,
+    input_path,
+    monkeypatch,
+):
+    page.select_file(input_path)
+
+    update = Mock(wraps=page._update_controls)
+
+    monkeypatch.setattr(
+        page,
+        "_update_controls",
+        update,
+    )
+
+    select_container(page, ".webm")
+
+    update.assert_called_once_with()
+
+
+def test_unchanged_custom_destination_emits_nothing(
+    page,
+    input_path,
+    tmp_path,
+):
+    page.select_file(input_path)
+
+    destination = tmp_path / "custom.mp4"
+
+    page.set_output_path(destination)
+
+    configuration_changed = Mock()
+    output_changed = Mock()
+
+    page.configuration_changed.connect(
+        configuration_changed
+    )
+
+    page.output_changed.connect(output_changed)
+
+    page.set_output_path(destination)
+
+    configuration_changed.assert_not_called()
+    output_changed.assert_not_called()
+
+
+def test_unchanged_suggested_destination_emits_nothing(
+    page,
+    input_path,
+):
+    page.select_file(input_path)
+
+    configuration_changed = Mock()
+    output_changed = Mock()
+
+    page.configuration_changed.connect(
+        configuration_changed
+    )
+
+    page.output_changed.connect(output_changed)
+
+    page.reset_output_path()
+
+    configuration_changed.assert_not_called()
+    output_changed.assert_not_called()
+
+
+def test_unchanged_encoder_inventory_emits_nothing(
+    page,
+):
+    panel = page._video_panel
+
+    callback = Mock()
+
+    panel.options_changed.connect(callback)
+
+    panel.set_encoders(
+        panel.available_encoders
+    )
+
+    callback.assert_not_called()
+
+
+def test_unchanged_container_inventory_emits_nothing(
+    page,
+):
+    configuration_changed = Mock()
+    container_changed = Mock()
+
+    page.configuration_changed.connect(
+        configuration_changed
+    )
+
+    page.container_changed.connect(
+        container_changed
+    )
+
+    page._replace_containers(
+        CONTAINER_OPTIONS
+    )
+
+    configuration_changed.assert_not_called()
+    container_changed.assert_not_called()

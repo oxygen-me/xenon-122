@@ -63,3 +63,7 @@ class FFmpegAvailabilityChanged(Event):
 @dataclass(frozen=True)
 class FFmpegCapabilitiesChanged(Event):
     pass
+
+@dataclass(frozen=True)
+class YtDlpAvailabilityChanged(Event):
+    pass

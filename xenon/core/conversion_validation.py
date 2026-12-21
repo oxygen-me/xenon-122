@@ -10,6 +10,10 @@ from xenon.core.conversion import (
     VideoOptions,
 )
 from xenon.core.errors import ValidationError
+from xenon.core.encoder_policy import (
+    validate_audio_encoder_options,
+    validate_video_encoder_options,
+)
 
 
 def validate_conversion_request(
@@ -102,6 +106,9 @@ def _validate_video(
             "Video preset",
         )
 
+    if options.mode == StreamMode.ENCODE:
+        validate_video_encoder_options(options)
+
 
 def _validate_audio(
     options: AudioOptions,
@@ -134,6 +141,9 @@ def _validate_audio(
         options.channels,
         "Audio channel count",
     )
+
+    if options.mode == StreamMode.ENCODE:
+        validate_audio_encoder_options(options)
 
 
 def _validate_subtitles(

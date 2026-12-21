@@ -1,7 +1,5 @@
 """Execution and monitoring of FFmpeg subprocesses."""
 
-import subprocess
-
 from collections import deque
 from collections.abc import Callable
 from queue import Empty, Queue
@@ -16,6 +14,8 @@ from xenon.engines.ffmpeg_progress import (
     FFmpegProgress,
     FFmpegProgressParser,
 )
+from xenon.tools.managed_process import ManagedProcess
+from xenon.tools.process_cleanup import cleanup_process
 
 
 class FFmpegProcessRunner:
@@ -36,54 +36,59 @@ class FFmpegProcessRunner:
         self._check_cancellation(is_cancelled)
 
         try:
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            process = ManagedProcess(command)
 
         except OSError as error:
             raise FFmpegExecutionError(
                 f"Unable to execute FFmpeg: {error}"
             ) from error
 
-        progress_queue: Queue[str] = Queue()
-
-        errors: deque[str] = deque(
-            maxlen=self.ERROR_HISTORY_LIMIT
-        )
-
-        parser = FFmpegProgressParser()
-
         readers: list[Thread] = []
 
+        failed = True
+
         try:
+            progress_queue: Queue[str] = Queue()
+
+            errors: deque[str] = deque(
+                maxlen=self.ERROR_HISTORY_LIMIT
+            )
+
+            parser = FFmpegProgressParser()
+
             assert process.stdout is not None
             assert process.stderr is not None
 
             stdout_reader = Thread(
                 target=self._read_stdout,
-                args=(process.stdout, progress_queue),
+                args=(
+                    process.stdout,
+                    progress_queue,
+                ),
                 name="ffmpeg-stdout",
             )
 
             stderr_reader = Thread(
                 target=self._read_stderr,
-                args=(process.stderr, errors),
+                args=(
+                    process.stderr,
+                    errors,
+                ),
                 name="ffmpeg-stderr",
             )
 
-            for reader in (stdout_reader, stderr_reader):
+            for reader in (
+                stdout_reader,
+                stderr_reader,
+            ):
                 reader.start()
                 readers.append(reader)
 
             while True:
                 self._check_cancellation(is_cancelled)
+
+                if process.poll() is not None:
+                    break
 
                 try:
                     line = progress_queue.get(
@@ -91,9 +96,6 @@ class FFmpegProcessRunner:
                     )
 
                 except Empty:
-                    if process.poll() is not None:
-                        break
-
                     continue
 
                 self._dispatch_progress(
@@ -103,6 +105,8 @@ class FFmpegProcessRunner:
                 )
 
             return_code = process.wait()
+
+            process.terminate_tree()
 
             for reader in readers:
                 reader.join()
@@ -129,27 +133,20 @@ class FFmpegProcessRunner:
 
                 raise FFmpegExecutionError(
                     message
-                    or f"FFmpeg exited with code {return_code}."
+                    or (
+                        "FFmpeg exited with code "
+                        f"{return_code}."
+                    )
                 )
 
+            failed = False
+
         finally:
-            if process.poll() is None:
-                try:
-                    process.kill()
-
-                except ProcessLookupError:
-                    pass
-
-            process.wait()
-
-            for reader in readers:
-                reader.join()
-
-            if process.stdout is not None:
-                process.stdout.close()
-
-            if process.stderr is not None:
-                process.stderr.close()
+            cleanup_process(
+                process,
+                readers,
+                preserve_exception=failed,
+            )
 
     @staticmethod
     def _read_stdout(

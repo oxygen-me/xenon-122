@@ -3,6 +3,7 @@
 from unittest.mock import Mock
 
 import pytest
+from dataclasses import replace
 
 from PySide6.QtCore import QMimeData, QUrl, QProcess
 from PySide6.QtWidgets import QFileDialog, QApplication
@@ -1775,3 +1776,721 @@ def test_cancelled_conversion_has_no_result_actions(
     assert not page._open_output_button.isEnabled()
     assert not page._reveal_output_button.isEnabled()
     assert not page._copy_output_button.isEnabled()
+
+
+def test_unchanged_capabilities_preserve_result(
+    capability_execution,
+    input_path,
+):
+    (
+        page,
+        manager,
+        _,
+        _,
+        event_bus,
+    ) = capability_execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    assert page.conversion_result is result
+    assert not page._result_actions.isHidden()
+
+
+def test_unavailable_capabilities_preserve_result(
+    capability_execution,
+    input_path,
+):
+    (
+        page,
+        manager,
+        _,
+        capability_service,
+        event_bus,
+    ) = capability_execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    capability_service.availability = (
+        FFmpegCapabilityAvailability(
+            status=ToolAvailabilityStatus.UNAVAILABLE,
+        )
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    assert page.conversion_result is result
+    assert not page._convert_button.isEnabled()
+
+
+def test_removed_container_invalidates_result(
+    capability_execution,
+    input_path,
+):
+    (
+        page,
+        manager,
+        _,
+        capability_service,
+        event_bus,
+    ) = capability_execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    availability = capability_service.availability
+
+    capability_service.availability = replace(
+        availability,
+        capabilities=replace(
+            availability.capabilities,
+            muxers=(),
+        ),
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    assert page.conversion_result is None
+    assert page._result_actions.isHidden()
+    assert page._result_label.isHidden()
+
+    assert page.output_path is None
+    assert not page._convert_button.isEnabled()
+
+
+def test_deferred_container_removal_invalidates_result(
+    capability_execution,
+    input_path,
+):
+    (
+        page,
+        manager,
+        _,
+        capability_service,
+        event_bus,
+    ) = capability_execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    availability = capability_service.availability
+
+    capability_service.availability = replace(
+        availability,
+        capabilities=replace(
+            availability.capabilities,
+            muxers=(),
+        ),
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    assert page._capabilities_pending
+    assert page.output_path is not None
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    assert not page._capabilities_pending
+    assert not page.is_busy
+
+    assert page.conversion_result is None
+    assert page._result_actions.isHidden()
+    assert page.output_path is None
+
+
+def test_deferred_unchanged_capabilities_preserve_result(
+    capability_execution,
+    input_path,
+):
+    (
+        page,
+        manager,
+        _,
+        _,
+        event_bus,
+    ) = capability_execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    assert page._capabilities_pending
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    assert not page._capabilities_pending
+    assert page.conversion_result is result
+    assert not page._result_actions.isHidden()
+
+
+def test_control_update_validates_request_once(
+    execution,
+    input_path,
+    monkeypatch,
+):
+    page, _, _ = execution
+
+    page.select_file(input_path)
+
+    build_request = Mock(
+        wraps=page.build_request
+    )
+
+    monkeypatch.setattr(
+        page,
+        "build_request",
+        build_request,
+    )
+
+    page._update_controls()
+
+    build_request.assert_called_once_with()
+
+    assert page._convert_button.isEnabled()
+
+
+def test_invalid_control_update_validates_once(
+    execution,
+    input_path,
+    monkeypatch,
+):
+    page, _, _ = execution
+
+    page.select_file(input_path)
+
+    page._video_panel.set_mode(
+        StreamMode.DISCARD
+    )
+
+    page._audio_panel.set_mode(
+        StreamMode.DISCARD
+    )
+
+    page._subtitle_panel.set_mode(
+        StreamMode.DISCARD
+    )
+
+    build_request = Mock(
+        wraps=page.build_request
+    )
+
+    monkeypatch.setattr(
+        page,
+        "build_request",
+        build_request,
+    )
+
+    page._update_controls()
+
+    build_request.assert_called_once_with()
+
+    assert not page._convert_button.isEnabled()
+
+
+def test_control_update_without_input_skips_validation(
+    execution,
+    monkeypatch,
+):
+    page, _, _ = execution
+
+    build_request = Mock(
+        wraps=page.build_request
+    )
+
+    monkeypatch.setattr(
+        page,
+        "build_request",
+        build_request,
+    )
+
+    page._update_controls()
+
+    build_request.assert_not_called()
+
+    assert not page._convert_button.isEnabled()
+
+
+def test_result_tracks_effective_configuration(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    assert (
+        page._result_configuration
+        == page._configuration_snapshot()
+    )
+
+
+def test_inactive_video_bitrate_preserves_result(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    assert page._video_panel.mode == StreamMode.COPY
+
+    page._video_panel._bit_rate.setValue(2500)
+
+    assert page.conversion_result is result
+    assert not page._result_actions.isHidden()
+
+
+def test_inactive_audio_bitrate_preserves_result(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    assert page._audio_panel.mode == StreamMode.COPY
+
+    page._audio_panel._bit_rate.setValue(192)
+
+    assert page.conversion_result is result
+
+
+def test_unchanged_configuration_preserves_result(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    page._on_configuration_changed()
+
+    assert page.conversion_result is result
+
+
+def test_active_bitrate_change_invalidates_result(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    page.select_file(input_path)
+
+    panel = page._video_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel.set_encoder("libx264")
+    panel._bit_rate.setValue(2500)
+
+    page.start_conversion()
+
+    task = manager.get(page._active_task_id)
+
+    assert task is not None
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    panel._bit_rate.setValue(3000)
+
+    assert page.conversion_result is None
+    assert page._result_configuration is None
+    assert page._result_actions.isHidden()
+
+
+def test_metadata_change_clears_result_configuration(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    page._preserve_metadata.setChecked(False)
+
+    assert page.conversion_result is None
+    assert page._result_configuration is None
+
+
+def test_new_input_clears_result_configuration(
+    execution,
+    input_path,
+    tmp_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    another = tmp_path / "another.mkv"
+    another.write_bytes(b"another")
+
+    page.select_file(another)
+
+    assert page.conversion_result is None
+    assert page._result_configuration is None
+
+
+def test_same_destination_preserves_result(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    page.set_output_path(result.output_path)
+
+    assert page.conversion_result is result
+    assert page.output_is_custom
+    assert not page._result_actions.isHidden()
+
+
+def test_same_custom_destination_preserves_result(
+    execution,
+    input_path,
+    tmp_path,
+):
+    page, manager, _ = execution
+
+    page.select_file(input_path)
+
+    destination = tmp_path / "custom.mp4"
+
+    page.set_output_path(destination)
+    page.start_conversion()
+
+    task = manager.get(page._active_task_id)
+
+    assert task is not None
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    page.set_output_path(destination)
+
+    assert page.conversion_result is result
+
+
+def test_unchanged_suggestion_preserves_result(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    page.reset_output_path()
+
+    assert page.conversion_result is result
+
+
+def test_reset_to_different_destination_clears_result(
+    execution,
+    input_path,
+    tmp_path,
+):
+    page, manager, _ = execution
+
+    page.select_file(input_path)
+
+    page.set_output_path(
+        tmp_path / "custom.mp4"
+    )
+
+    page.start_conversion()
+
+    task = manager.get(page._active_task_id)
+
+    assert task is not None
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    page.reset_output_path()
+
+    assert page.conversion_result is None
+    assert page._result_configuration is None
+    assert page._result_actions.isHidden()
+
+
+def test_capability_refresh_emits_configuration_once(
+    capability_execution,
+):
+    page, _, _, _, event_bus = capability_execution
+
+    callback = Mock()
+
+    page.configuration_changed.connect(callback)
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    callback.assert_called_once_with()
+
+
+def test_capability_refresh_updates_controls_once(
+    capability_execution,
+    monkeypatch,
+):
+    page, _, _, _, event_bus = capability_execution
+
+    update = Mock(wraps=page._update_controls)
+
+    monkeypatch.setattr(
+        page,
+        "_update_controls",
+        update,
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    update.assert_called_once_with()
+
+
+def test_disposal_preserves_active_conversion_task(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    page.dispose()
+
+    assert manager.get(task.id) is task
+
+    assert task.status == TaskStatus.RUNNING
+
+    manager.complete(task.id)
+
+    assert task.status == TaskStatus.COMPLETED
+    assert page.conversion_result is None
+
+
+def test_disposal_releases_capability_subscription(
+    capability_execution,
+):
+    page, *_ = capability_execution
+
+    subscription = page._capability_subscription
+
+    assert subscription is not None
+    assert subscription.active
+
+    page.dispose()
+
+    assert not subscription.active
+
+    assert page._capability_subscription is None
+
+
+def test_disposed_page_ignores_capability_events(
+    capability_execution,
+    monkeypatch,
+):
+    page, _, _, _, event_bus = capability_execution
+
+    page.dispose()
+
+    refresh = Mock()
+
+    monkeypatch.setattr(
+        page,
+        "_refresh_capability_state",
+        refresh,
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    refresh.assert_not_called()
+
+
+def test_disposal_clears_deferred_capability_refresh(
+    capability_execution,
+    input_path,
+):
+    page, manager, _, _, event_bus = capability_execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    event_bus.publish(
+        FFmpegCapabilitiesChanged()
+    )
+
+    assert page._capabilities_pending
+
+    page.dispose()
+
+    assert not page._capabilities_pending
+
+    manager.complete(task.id)
+
+    assert not page._capabilities_pending
+    assert page.conversion_result is None
+
+
+def test_disposal_is_marked_complete(execution):
+    page, *_ = execution
+
+    assert not page._disposed
+
+    page.dispose()
+
+    assert page._disposed

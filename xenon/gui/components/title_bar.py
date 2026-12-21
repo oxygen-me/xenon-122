@@ -140,13 +140,17 @@ class TitleBar(QWidget):
         self._maximize_button.setAccessibleName(icon_name)
 
     def eventFilter(
-        self,
-        watched: QObject,
-        event: QEvent,
+            self,
+            watched: QObject,
+            event: QEvent,
     ) -> bool:
+        window = getattr(self, "_window", None)
+
         if (
-            watched is self._window
-            and event.type() == QEvent.Type.WindowStateChange
+                window is not None
+                and watched is window
+                and event.type()
+                == QEvent.Type.WindowStateChange
         ):
             self._update_window_state()
 

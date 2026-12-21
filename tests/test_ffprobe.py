@@ -49,22 +49,19 @@ def engine(locator):
 
 @pytest.fixture
 def process(monkeypatch):
-    process = Mock()
-
-    process.returncode = 0
-    process.poll.return_value = 0
-
-    process.communicate.return_value = (
-        '{"format": {}, "streams": []}',
-        "",
+    result = subprocess.CompletedProcess(
+        args=[],
+        returncode=0,
+        stdout='{"format": {}, "streams": []}',
+        stderr="",
     )
 
     monkeypatch.setattr(
-        "xenon.engines.ffprobe.subprocess.Popen",
-        Mock(return_value=process),
+        "xenon.engines.ffprobe.run_managed",
+        Mock(return_value=result),
     )
 
-    return process
+    return result
 
 
 def test_probe_returns_dictionary(engine, media_file, process):
@@ -98,10 +95,8 @@ def test_rejects_execution_failure(
     process,
 ):
     process.returncode = 1
-    process.communicate.return_value = (
-        "",
-        "Invalid media file",
-    )
+    process.stdout = ""
+    process.stderr = "Invalid media file"
 
     with pytest.raises(
         FFprobeExecutionError,
@@ -111,10 +106,8 @@ def test_rejects_execution_failure(
 
 
 def test_rejects_invalid_json(engine, media_file, process):
-    process.communicate.return_value = (
-        "invalid json",
-        "",
-    )
+    process.stdout = "invalid json"
+    process.stderr = ""
 
     with pytest.raises(FFprobeParseError):
         engine.probe_raw(media_file)
@@ -125,7 +118,8 @@ def test_rejects_unexpected_json_structure(
     media_file,
     process,
 ):
-    process.communicate.return_value = ("[]", "")
+    process.stdout = "[]"
+    process.stderr = ""
 
     with pytest.raises(FFprobeParseError):
         engine.probe_raw(media_file)
@@ -137,13 +131,19 @@ def test_rejects_process_start_failure(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        "xenon.engines.ffprobe.subprocess.Popen",
-        Mock(side_effect=OSError("Cannot start process")),
+        "xenon.engines.ffprobe.run_managed",
+        Mock(
+            side_effect=OSError(
+                "Cannot start process"
+            )
+        ),
     )
 
-    with pytest.raises(FFprobeExecutionError):
+    with pytest.raises(
+        FFprobeExecutionError,
+        match="Cannot start process",
+    ):
         engine.probe_raw(media_file)
-
 
 def test_cancellation_before_execution(
     engine,
@@ -162,51 +162,46 @@ def test_cancellation_before_execution(
 def test_cancellation_during_execution(
     engine,
     media_file,
-    process,
+    monkeypatch,
 ):
     cancellation = Event()
 
-    process.poll.return_value = None
+    def capture(command, *, is_cancelled):
+        cancellation.set()
 
-    def communicate(timeout=None):
-        if timeout is not None:
-            cancellation.set()
+        assert is_cancelled()
 
-            raise subprocess.TimeoutExpired(
-                cmd="ffprobe",
-                timeout=timeout,
-            )
+        raise OperationCancelledError(
+            "Subprocess execution was cancelled."
+        )
 
-        return "", ""
+    monkeypatch.setattr(
+        "xenon.engines.ffprobe.run_managed",
+        capture,
+    )
 
-    process.communicate.side_effect = communicate
-
-    with pytest.raises(OperationCancelledError):
+    with pytest.raises(
+        OperationCancelledError,
+        match="Media inspection was cancelled",
+    ):
         engine.probe_raw(
             media_file,
             is_cancelled=cancellation.is_set,
         )
 
-    process.kill.assert_called_once()
 
-    assert process.communicate.call_count == 2
-
-    process.communicate.assert_any_call(timeout=0.1)
-    process.communicate.assert_called_with()
-
-
-def test_retries_after_communication_timeout(
+def test_managed_capture_called_once(
     engine,
     media_file,
     process,
+    monkeypatch,
 ):
-    process.communicate.side_effect = [
-        subprocess.TimeoutExpired(
-            cmd="ffprobe",
-            timeout=0.1,
-        ),
-        ('{"format": {}, "streams": []}', ""),
-    ]
+    capture = Mock(return_value=process)
+
+    monkeypatch.setattr(
+        "xenon.engines.ffprobe.run_managed",
+        capture,
+    )
 
     result = engine.probe_raw(media_file)
 
@@ -215,12 +210,15 @@ def test_retries_after_communication_timeout(
         "streams": [],
     }
 
-    assert process.communicate.call_count == 2
+    capture.assert_called_once()
+
+    assert capture.call_args.kwargs == {
+        "is_cancelled": None,
+    }
 
 
 def test_probe_returns_media_info(engine, media_file, process):
-    process.communicate.return_value = (
-        """
+    process.stdout = """
         {
             "format": {
                 "filename": "example.mkv",
@@ -236,9 +234,8 @@ def test_probe_returns_media_info(engine, media_file, process):
                 }
             ]
         }
-        """,
-        "",
-    )
+        """
+    process.stderr = ""
 
     info = engine.probe(media_file)
 
@@ -246,3 +243,103 @@ def test_probe_returns_media_info(engine, media_file, process):
     assert len(info.video_streams) == 1
     assert info.video_streams[0].codec_name == "h264"
     assert info.video_streams[0].width == 1920
+
+
+def test_capture_failure(
+    engine,
+    media_file,
+    monkeypatch,
+):
+    original = OSError("Pipe read failed")
+
+    monkeypatch.setattr(
+        "xenon.engines.ffprobe.run_managed",
+        Mock(side_effect=original),
+    )
+
+    with pytest.raises(
+        FFprobeExecutionError,
+        match="Pipe read failed",
+    ) as raised:
+        engine.probe_raw(media_file)
+
+    assert raised.value.__cause__ is original
+
+
+@pytest.mark.parametrize(
+    "returncode",
+    [1, 2, 7, 255],
+)
+def test_execution_failure_without_stderr(
+    engine,
+    media_file,
+    process,
+    returncode,
+):
+    process.returncode = returncode
+    process.stdout = ""
+    process.stderr = "  "
+
+    with pytest.raises(
+        FFprobeExecutionError,
+        match=f"exited with code {returncode}",
+    ):
+        engine.probe_raw(media_file)
+
+
+@pytest.mark.parametrize(
+    "returncode",
+    [0, 1],
+)
+def test_cancellation_after_capture(
+    engine,
+    media_file,
+    process,
+    monkeypatch,
+    returncode,
+):
+    cancellation = Event()
+
+    process.returncode = returncode
+
+    def capture(command, *, is_cancelled):
+        cancellation.set()
+        return process
+
+    monkeypatch.setattr(
+        "xenon.engines.ffprobe.run_managed",
+        capture,
+    )
+
+    with pytest.raises(OperationCancelledError):
+        engine.probe_raw(
+            media_file,
+            is_cancelled=cancellation.is_set,
+        )
+
+
+def test_capture_receives_cancellation_callback(
+    engine,
+    media_file,
+    process,
+    monkeypatch,
+):
+    capture = Mock(return_value=process)
+
+    monkeypatch.setattr(
+        "xenon.engines.ffprobe.run_managed",
+        capture,
+    )
+
+    def cancelled():
+        return False
+
+    engine.probe_raw(
+        media_file,
+        is_cancelled=cancelled,
+    )
+
+    assert (
+        capture.call_args.kwargs["is_cancelled"]
+        is cancelled
+    )

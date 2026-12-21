@@ -112,19 +112,15 @@ def test_failure_without_stderr(runner):
 
 def test_executable_failure(runner, monkeypatch):
     def fail(*args, **kwargs):
-        raise FileNotFoundError("Missing executable")
+        raise OSError("Executable unavailable")
 
     monkeypatch.setattr(
-        subprocess,
-        "Popen",
+        "xenon.engines.ffmpeg_process.ManagedProcess",
         fail,
     )
 
-    with pytest.raises(
-        FFmpegExecutionError,
-        match="Missing executable",
-    ):
-        runner.run(["missing.exe"])
+    with pytest.raises(FFmpegExecutionError):
+        runner.run(["ffmpeg.exe"])
 
 
 def test_cancel_before_execution(runner):

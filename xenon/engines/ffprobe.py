@@ -1,11 +1,9 @@
 """FFprobe execution and media inspection."""
 
 import json
-import subprocess
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 from xenon.core.errors import (
     ValidationError,
@@ -18,6 +16,7 @@ from xenon.core.local_paths import validate_local_path
 from xenon.core.media import MediaInfo
 from xenon.engines.ffprobe_parser import parse_media_info
 from xenon.tools.ffmpeg_locator import FFmpegLocator
+from xenon.tools.managed_capture import run_managed
 
 
 class FFprobeEngine:
@@ -161,48 +160,40 @@ class FFprobeEngine:
 
     @staticmethod
     def _execute(
-        command: list[str],
-        is_cancelled: Callable[[], bool] | None,
+            command: list[str],
+            *,
+            is_cancelled: Callable[[], bool] | None,
     ) -> str:
+        FFprobeEngine._check_cancellation(is_cancelled)
+
         try:
-            process = subprocess.Popen(
+            result = run_managed(
                 command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                is_cancelled=is_cancelled,
             )
-        except OSError as error:
-            raise FFprobeExecutionError(
-                f"Failed to start FFprobe: {error}"
+
+        except OperationCancelledError as error:
+            raise OperationCancelledError(
+                "Media inspection was cancelled."
             ) from error
 
-        try:
-            while True:
-                FFprobeEngine._check_cancellation(is_cancelled)
+        except OSError as error:
+            raise FFprobeExecutionError(
+                f"Failed to execute FFprobe: {error}"
+            ) from error
 
-                try:
-                    stdout, stderr = process.communicate(
-                        timeout=0.1,
-                    )
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+        FFprobeEngine._check_cancellation(is_cancelled)
 
-            if process.returncode != 0:
-                raise FFprobeExecutionError(
-                    stderr.strip()
-                    or f"FFprobe exited with code {process.returncode}."
+        if result.returncode != 0:
+            raise FFprobeExecutionError(
+                result.stderr.strip()
+                or (
+                    "FFprobe exited with code "
+                    f"{result.returncode}."
                 )
+            )
 
-            return stdout
-
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
+        return result.stdout
 
     @staticmethod
     def _check_cancellation(

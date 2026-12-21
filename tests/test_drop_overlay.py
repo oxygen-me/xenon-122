@@ -2,7 +2,7 @@
 
 import pytest
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QWidget
 
 from xenon.gui.components.drop_overlay import DropOverlay
@@ -102,3 +102,51 @@ def test_host_hide_deactivates_overlay(overlay):
     host.hide()
 
     assert widget.isHidden()
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        QEvent.Type.Resize,
+        QEvent.Type.Hide,
+        QEvent.Type.Show,
+    ],
+)
+def test_event_filter_without_host(
+    overlay,
+    monkeypatch,
+    event_type,
+):
+    widget, host = overlay
+
+    with monkeypatch.context() as patch:
+        patch.delattr(widget, "_host")
+
+        result = widget.eventFilter(
+            host,
+            QEvent(event_type),
+        )
+
+        assert result is False
+
+
+def test_event_filter_ignores_unrelated_widget(
+    overlay,
+):
+    widget, _ = overlay
+
+    unrelated = QWidget()
+
+    try:
+        widget.activate()
+
+        result = widget.eventFilter(
+            unrelated,
+            QEvent(QEvent.Type.Hide),
+        )
+
+        assert result is False
+        assert not widget.isHidden()
+
+    finally:
+        unrelated.deleteLater()

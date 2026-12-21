@@ -525,3 +525,203 @@ def test_fractional_frame_rate(request_model):
     )
 
     validate_conversion_request(request)
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    ["libx264", "libx265"],
+)
+@pytest.mark.parametrize(
+    "quality",
+    [-1, 52],
+)
+def test_encoder_quality_out_of_range(
+    request_model,
+    encoder,
+    quality,
+):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder=encoder,
+            quality=quality,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="must be between",
+    ):
+        validate_conversion_request(request)
+
+
+def test_encoder_quality_unsupported(request_model):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="mpeg4",
+            quality=23,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Quality control is not supported",
+    ):
+        validate_conversion_request(request)
+
+
+def test_encoder_preset_unsupported(request_model):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="mpeg4",
+            preset="medium",
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Preset control is not supported",
+    ):
+        validate_conversion_request(request)
+
+
+def test_encoder_preset_unknown(request_model):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="libx264",
+            preset="unknown",
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Invalid preset",
+    ):
+        validate_conversion_request(request)
+
+
+def test_encoder_conflicting_rate_control(request_model):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="libx264",
+            quality=23,
+            bit_rate=2_000_000,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="cannot be combined",
+    ):
+        validate_conversion_request(request)
+
+
+def test_ffv1_rejects_bitrate(request_model):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="ffv1",
+            bit_rate=2_000_000,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Video bit rate is not supported",
+    ):
+        validate_conversion_request(request)
+
+
+def test_ffv1_accepts_dimensions(request_model):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="ffv1",
+            width=1280,
+            height=720,
+        ),
+    )
+
+    validate_conversion_request(request)
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "flac",
+        "alac",
+        "truehd",
+        "wavpack",
+        "pcm_s16le",
+        "pcm_s24le",
+    ],
+)
+def test_audio_encoder_rejects_bitrate(
+    request_model,
+    encoder,
+):
+    request = replace(
+        request_model,
+        audio=AudioOptions(
+            mode=StreamMode.ENCODE,
+            encoder=encoder,
+            bit_rate=192_000,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Audio bit rate is not supported",
+    ):
+        validate_conversion_request(request)
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "flac",
+        "alac",
+        "pcm_s16le",
+    ],
+)
+def test_lossless_audio_accepts_other_parameters(
+    request_model,
+    encoder,
+):
+    request = replace(
+        request_model,
+        audio=AudioOptions(
+            mode=StreamMode.ENCODE,
+            encoder=encoder,
+            sample_rate=48_000,
+            channels=2,
+        ),
+    )
+
+    validate_conversion_request(request)
+
+
+def test_unknown_encoder_accepts_generic_bitrate(
+    request_model,
+):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="unknown",
+            bit_rate=2_000_000,
+        ),
+    )
+
+    validate_conversion_request(request)

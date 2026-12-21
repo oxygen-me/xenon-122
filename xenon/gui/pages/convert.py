@@ -149,6 +149,7 @@ class ConvertPage(QWidget):
 
         self._capability_subscription = None
         self._task_subscriptions = ()
+        self._disposed = False
 
         self._input_path: Path | None = None
         self._output_path: Path | None = None
@@ -156,6 +157,7 @@ class ConvertPage(QWidget):
 
         self._active_task_id: str | None = None
         self._conversion_result: ConversionResult | None = None
+        self._result_configuration: tuple | None = None
 
         self._starting_conversion = False
         self._applying_capabilities = False
@@ -174,7 +176,10 @@ class ConvertPage(QWidget):
             CodecType, tuple[str, ...]
         ] = {}
 
-        self._forced_discards: set[CodecType] = set()
+        self._forced_discards: dict[
+            CodecType,
+            tuple[StreamMode, str | None],
+        ] = {}
 
         self._build_ui()
 
@@ -618,18 +623,6 @@ class ConvertPage(QWidget):
             self._on_configuration_changed
         )
 
-        self.input_changed.connect(
-            self._on_configuration_changed
-        )
-
-        self.output_changed.connect(
-            self._on_configuration_changed
-        )
-
-        self.container_changed.connect(
-            self._on_configuration_changed
-        )
-
         self._capability_refresh_button.clicked.connect(
             self._refresh_capabilities
         )
@@ -686,6 +679,8 @@ class ConvertPage(QWidget):
         self._output_path = output_path
         self._output_is_custom = False
 
+        self._reset_source_configuration()
+
         self._input_field.setText(str(path))
         self._input_field.setToolTip(str(path))
 
@@ -693,11 +688,16 @@ class ConvertPage(QWidget):
         self._refresh_output_field()
         self._clear_message()
 
-        self._start_probe()
-        self._update_controls()
+        if self._media_probe_service is not None:
+            self._start_probe()
+
+        else:
+            self._update_controls()
 
         self.input_changed.emit(path)
         self.output_changed.emit(output_path)
+
+        self.configuration_changed.emit()
 
     def set_output_path(self, path: Path) -> None:
         """Set a user-selected output destination."""
@@ -766,15 +766,10 @@ class ConvertPage(QWidget):
                     "The output cannot replace the input file."
                 )
 
-        self._output_path = path
-        self._output_is_custom = True
-
-        self._clear_result()
-        self._refresh_output_field()
-        self._clear_message()
-        self._update_controls()
-
-        self.output_changed.emit(path)
+        self._apply_output_path(
+            path,
+            custom=True,
+        )
 
     def reset_output_path(self) -> None:
         """Restore the automatically suggested destination."""
@@ -791,64 +786,70 @@ class ConvertPage(QWidget):
         if self._container_combo.currentIndex() < 0:
             return
 
-        self._output_path = suggest_output_path(
+        path = suggest_output_path(
             self._input_path,
             self.container,
         )
 
-        self._output_is_custom = False
-
-        self._clear_result()
-        self._refresh_output_field()
-        self._clear_message()
-        self._update_controls()
-
-        self.output_changed.emit(self._output_path)
+        self._apply_output_path(
+            path,
+            custom=False,
+        )
 
     def _on_container_changed(
             self,
             index: int,
     ) -> None:
-        if index < 0:
-            self._output_path = None
-            self._output_is_custom = False
+        previous_applying = self._applying_capabilities
 
-            self._refresh_output_field()
-            self._update_controls()
+        self._applying_capabilities = True
 
-            self.output_changed.emit(None)
-            self.container_changed.emit(None)
+        try:
+            if index < 0:
+                self._apply_output_path(
+                    None,
+                    custom=False,
+                )
 
-            return
-
-        self._apply_compatibility()
-
-        if self._input_path is not None:
-            if (
-                    self._output_is_custom
-                    and self._output_path is not None
-            ):
-                try:
-                    self.set_output_path(
-                        self._output_path
-                    )
-
-                except (ValidationError, OSError) as error:
-                    self.reset_output_path()
-
-                    self._set_message(
-                        str(error),
-                        error=True,
-                    )
+                self.container_changed.emit(None)
 
             else:
-                self.reset_output_path()
+                self._apply_compatibility()
 
-        self._update_controls()
+                if self._input_path is not None:
+                    if (
+                            self._output_is_custom
+                            and self._output_path is not None
+                    ):
+                        try:
+                            self.set_output_path(
+                                self._output_path
+                            )
 
-        self.container_changed.emit(
-            self.container
-        )
+                        except (
+                                ValidationError,
+                                OSError,
+                        ) as error:
+                            self.reset_output_path()
+
+                            self._set_message(
+                                str(error),
+                                error=True,
+                            )
+
+                    else:
+                        self.reset_output_path()
+
+                self.container_changed.emit(
+                    self.container
+                )
+
+        finally:
+            self._applying_capabilities = (
+                previous_applying
+            )
+
+        self._on_configuration_changed()
 
     def _refresh_output_field(self) -> None:
         value = (
@@ -968,7 +969,7 @@ class ConvertPage(QWidget):
         )
 
         self._convert_button.setEnabled(
-            self._can_start_conversion()
+            self._can_start_conversion(error)
         )
 
         task = (
@@ -1272,9 +1273,7 @@ class ConvertPage(QWidget):
             return
 
         if not self.is_busy:
-            if self._conversion_result is not None:
-                self._clear_result()
-                self._clear_message()
+            self._invalidate_changed_result()
 
         self._update_controls()
 
@@ -1435,6 +1434,8 @@ class ConvertPage(QWidget):
             self._capabilities_pending = True
             return
 
+        previous = self._configuration_snapshot()
+
         availability = (
             self._capability_service.availability
         )
@@ -1488,6 +1489,15 @@ class ConvertPage(QWidget):
 
         self._capability_status.setText(message)
 
+        current = self._configuration_snapshot()
+
+        if (
+                current != previous
+                and self._conversion_result is not None
+        ):
+            self._clear_result()
+            self._clear_message()
+
         self._update_controls()
 
         self.configuration_changed.emit()
@@ -1540,9 +1550,19 @@ class ConvertPage(QWidget):
             self._applying_capabilities = False
 
     def _replace_containers(
-        self,
-        options: tuple[ContainerOption, ...],
+            self,
+            options: tuple[ContainerOption, ...],
     ) -> None:
+        existing = tuple(
+            self._container_combo.itemData(index)
+            for index in range(
+                self._container_combo.count()
+            )
+        )
+
+        if options == existing:
+            return
+
         previous = self._container_combo.currentData()
 
         with QSignalBlocker(self._container_combo):
@@ -1559,9 +1579,7 @@ class ConvertPage(QWidget):
             )
 
             if index >= 0:
-                self._container_combo.setCurrentIndex(
-                    index
-                )
+                self._container_combo.setCurrentIndex(index)
 
             elif previous is not None:
                 self._container_combo.setCurrentIndex(-1)
@@ -1569,23 +1587,17 @@ class ConvertPage(QWidget):
         current = self._container_combo.currentData()
 
         if current != previous:
-            if current is None:
-                self._output_path = None
-                self._output_is_custom = False
-
-                self._refresh_output_field()
-                self.output_changed.emit(None)
-                self.container_changed.emit(None)
-
-            else:
-                self._on_container_changed(
-                    self._container_combo.currentIndex()
-                )
+            self._on_container_changed(
+                self._container_combo.currentIndex()
+            )
 
     def dispose(self) -> None:
-        """Release application event subscriptions."""
+        """Release subscriptions and pending inspection state."""
 
-        self._invalidate_probe()
+        if self._disposed:
+            return
+
+        self._disposed = True
 
         if self._capability_subscription is not None:
             self._capability_subscription.cancel()
@@ -1595,6 +1607,10 @@ class ConvertPage(QWidget):
             subscription.cancel()
 
         self._task_subscriptions = ()
+
+        self._capabilities_pending = False
+
+        self._invalidate_probe()
 
     def _build_execution_section(self) -> QWidget:
         section, layout = self._create_section(
@@ -1745,21 +1761,19 @@ class ConvertPage(QWidget):
 
         return section
 
-    def _can_start_conversion(self) -> bool:
-        if (
-            self._conversion_service is None
-            or self._task_manager is None
-            or self.is_busy
-        ):
-            return False
-
-        try:
-            self.build_request()
-
-        except ValidationError:
-            return False
-
-        return True
+    def _can_start_conversion(
+            self,
+            configuration_error: str | None,
+    ) -> bool:
+        return (
+                self._conversion_service is not None
+                and self._task_manager is not None
+                and not self.is_busy
+                and self._input_path is not None
+                and self.capabilities_ready
+                and self.media_ready
+                and configuration_error is None
+        )
 
     def _confirm_overwrite(self, path: Path) -> bool:
         dialog = QMessageBox(self)
@@ -2001,10 +2015,6 @@ class ConvertPage(QWidget):
 
         self._clear_result()
 
-        if self._capabilities_pending:
-            self._capabilities_pending = False
-            self._refresh_capability_state()
-
         if task is None:
             self._set_message(
                 "conversion result is unavailable",
@@ -2045,13 +2055,22 @@ class ConvertPage(QWidget):
                 error=True,
             )
 
-        self._update_controls()
+        if self._capabilities_pending:
+            self._capabilities_pending = False
+            self._refresh_capability_state()
+
+        else:
+            self._update_controls()
 
     def _show_result(
             self,
             result: ConversionResult,
     ) -> None:
         self._conversion_result = result
+
+        self._result_configuration = (
+            self._configuration_snapshot()
+        )
 
         self._result_label.setText(
             format_conversion_result(result)
@@ -2063,6 +2082,7 @@ class ConvertPage(QWidget):
 
     def _clear_result(self) -> None:
         self._conversion_result = None
+        self._result_configuration = None
 
         self._result_label.clear()
         self._result_label.hide()
@@ -2301,9 +2321,9 @@ class ConvertPage(QWidget):
         )
 
     def _apply_compatibility(
-        self,
-        *,
-        reset_modes: bool = False,
+            self,
+            *,
+            reset_modes: bool = False,
     ) -> None:
         profile = self.compatibility_profile
 
@@ -2322,7 +2342,7 @@ class ConvertPage(QWidget):
                 self._forced_discards.clear()
 
             for codec_type, panel, streams in (
-                self._stream_categories()
+                    self._stream_categories()
             ):
                 available = self._available_encoders.get(
                     codec_type,
@@ -2344,74 +2364,82 @@ class ConvertPage(QWidget):
                     if self._media_info is None:
                         continue
 
+                    if not streams:
+                        self._forced_discards.pop(
+                            codec_type,
+                            None,
+                        )
+
+                        panel.set_mode(StreamMode.DISCARD)
+
+                        continue
+
                     codecs = tuple(
                         stream.codec_name
                         for stream in streams
                     )
 
-                    if not streams:
-                        panel.set_mode(
-                            StreamMode.DISCARD
-                        )
-
-                        self._forced_discards.discard(
-                            codec_type
-                        )
-
-                        continue
-
                     if not supports_stream(
-                        profile,
-                        codec_type,
+                            profile,
+                            codec_type,
                     ):
-                        if (
-                            reset_modes
-                            or previous_mode
-                            != StreamMode.DISCARD
-                        ):
-                            self._forced_discards.add(
-                                codec_type
+                        if previous_mode != StreamMode.DISCARD:
+                            self._forced_discards.setdefault(
+                                codec_type,
+                                (
+                                    previous_mode,
+                                    previous_encoder,
+                                ),
                             )
 
-                        panel.set_mode(
-                            StreamMode.DISCARD
-                        )
+                        panel.set_mode(StreamMode.DISCARD)
 
                         continue
 
-                    was_forced = (
-                        codec_type
-                        in self._forced_discards
+                    restored = self._forced_discards.pop(
+                        codec_type,
+                        None,
                     )
 
-                    self._forced_discards.discard(
-                        codec_type
-                    )
+                    if restored is not None:
+                        (
+                            previous_mode,
+                            previous_encoder,
+                        ) = restored
 
-                    if not reset_modes and not was_forced:
-                        if (
-                            previous_mode
-                            == StreamMode.DISCARD
-                        ):
+                    if not reset_modes:
+                        if previous_mode == StreamMode.DISCARD:
+                            panel.set_mode(StreamMode.DISCARD)
+
                             continue
 
                         if (
-                            previous_mode == StreamMode.COPY
-                            and can_copy_streams(
-                                profile,
-                                codec_type,
-                                codecs,
-                            )
+                                previous_mode == StreamMode.COPY
+                                and can_copy_streams(
+                            profile,
+                            codec_type,
+                            codecs,
+                        )
                         ):
+                            panel.set_mode(StreamMode.COPY)
+
                             continue
 
-                        if (
-                            previous_mode == StreamMode.ENCODE
-                            and previous_encoder in compatible
-                        ):
-                            panel.set_encoder(
-                                previous_encoder
-                            )
+                        if previous_mode == StreamMode.ENCODE:
+                            panel.set_mode(StreamMode.ENCODE)
+
+                            if previous_encoder in compatible:
+                                panel.set_encoder(
+                                    previous_encoder
+                                )
+
+                            elif compatible:
+                                panel.set_encoder(
+                                    compatible[0]
+                                )
+
+                            else:
+                                panel.clear_encoder()
 
                             continue
 
@@ -2428,10 +2456,7 @@ class ConvertPage(QWidget):
                         recommendation.mode
                     )
 
-                    if (
-                        recommendation.mode
-                        == StreamMode.ENCODE
-                    ):
+                    if recommendation.mode == StreamMode.ENCODE:
                         if recommendation.encoder is None:
                             panel.clear_encoder()
 
@@ -2614,3 +2639,78 @@ class ConvertPage(QWidget):
         self._set_message(
             "output path copied"
         )
+
+    def _configuration_snapshot(self) -> tuple:
+        """Capture the effective conversion configuration."""
+
+        return (
+            self._input_path,
+            self._output_path,
+            self._container_combo.currentData(),
+            self._video_panel.options(),
+            self._audio_panel.options(),
+            self._subtitle_panel.options(),
+            self._preserve_metadata.isChecked(),
+        )
+
+    def _reset_source_configuration(self) -> None:
+        """Reset stream configuration for a new input."""
+
+        self._forced_discards.clear()
+
+        for _, panel, _ in self._stream_categories():
+            with QSignalBlocker(panel):
+                panel.set_mode(StreamMode.COPY)
+                panel.reset_parameters()
+
+                if panel.available_encoders:
+                    panel.set_encoder(
+                        panel.available_encoders[0]
+                    )
+
+                else:
+                    panel.clear_encoder()
+
+    def _invalidate_changed_result(self) -> None:
+        """Clear results that no longer match configuration."""
+
+        if self._conversion_result is None:
+            return
+
+        if (
+            self._configuration_snapshot()
+            == self._result_configuration
+        ):
+            return
+
+        self._clear_result()
+        self._clear_message()
+
+
+    def _apply_output_path(
+        self,
+        path: Path | None,
+        *,
+        custom: bool,
+    ) -> None:
+        previous_path = self._output_path
+        previous_custom = self._output_is_custom
+
+        if (
+            path == previous_path
+            and custom == previous_custom
+        ):
+            return
+
+        self._output_path = path
+        self._output_is_custom = custom
+
+        self._refresh_output_field()
+
+        if path != previous_path:
+            self._clear_result()
+            self._clear_message()
+
+            self.output_changed.emit(path)
+
+        self._on_configuration_changed()

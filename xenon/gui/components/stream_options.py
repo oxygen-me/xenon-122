@@ -15,6 +15,11 @@ from xenon.core.conversion import (
     SubtitleOptions,
     VideoOptions,
 )
+from xenon.core.encoder_policy import (
+    SOFTWARE_PRESETS,
+    get_audio_encoder_policy,
+    get_video_encoder_policy,
+)
 
 
 class StreamOptionsPanel(QWidget):
@@ -192,13 +197,17 @@ class StreamOptionsPanel(QWidget):
         )
 
     def set_encoders(
-        self,
-        encoders: tuple[str, ...],
+            self,
+            encoders: tuple[str, ...],
     ) -> None:
         """Replace available encoders and retain valid selections."""
 
-        previous = self._encoder_combo.currentText()
         names = tuple(dict.fromkeys(encoders))
+
+        if names == self.available_encoders:
+            return
+
+        previous = self._encoder_combo.currentText()
 
         with QSignalBlocker(self._encoder_combo):
             self._encoder_combo.clear()
@@ -214,6 +223,9 @@ class StreamOptionsPanel(QWidget):
 
         self._update_controls()
         self.options_changed.emit()
+
+    def reset_parameters(self) -> None:
+        """Reset stream-specific encoding parameters."""
 
     @property
     def available_encoders(self) -> tuple[str, ...]:
@@ -249,20 +261,7 @@ VIDEO_ENCODERS = (
 
 VIDEO_PRESETS = (
     "automatic",
-    "ultrafast",
-    "superfast",
-    "veryfast",
-    "faster",
-    "fast",
-    "medium",
-    "slow",
-    "slower",
-    "veryslow",
-    "placebo",
-)
-
-QUALITY_ENCODERS = frozenset(
-    {"libx264", "libx265"}
+    *SOFTWARE_PRESETS,
 )
 
 
@@ -361,13 +360,41 @@ class VideoOptionsPanel(StreamOptionsPanel):
                 and self.encoder is not None
         )
 
-        supports_quality = (
-                encoding
-                and self.encoder in QUALITY_ENCODERS
+        policy = get_video_encoder_policy(
+            self.selected_encoder
         )
+
+        supports_quality = (
+                encoding and policy.supports_quality
+        )
+
+        supports_bitrate = (
+                encoding and policy.supports_bitrate
+        )
+
+        supports_preset = (
+                encoding and policy.supports_preset
+        )
+
+        if policy.quality_range is not None:
+            minimum, maximum = policy.quality_range
+
+            with QSignalBlocker(self._quality):
+                previous = self._quality.value()
+
+                self._quality.setRange(
+                    minimum - 1,
+                    maximum,
+                )
+
+                if previous < minimum:
+                    self._quality.setValue(
+                        minimum - 1
+                    )
 
         if (
                 supports_quality
+                and supports_bitrate
                 and self._bit_rate.value() > 0
                 and self._quality.value() >= 0
         ):
@@ -376,15 +403,18 @@ class VideoOptionsPanel(StreamOptionsPanel):
 
         self._quality.setEnabled(
             supports_quality
-            and self._bit_rate.value() == 0
+            and (
+                    not supports_bitrate
+                    or self._bit_rate.value() == 0
+            )
         )
 
         self._preset_combo.setEnabled(
-            supports_quality
+            supports_preset
         )
 
         self._bit_rate.setEnabled(
-            encoding
+            supports_bitrate
             and (
                     not supports_quality
                     or self._quality.value() < 0
@@ -395,30 +425,30 @@ class VideoOptionsPanel(StreamOptionsPanel):
         if self.mode != StreamMode.ENCODE:
             return VideoOptions(mode=self.mode)
 
-        supports_quality = (
-            self.encoder in QUALITY_ENCODERS
+        policy = get_video_encoder_policy(
+            self.encoder
         )
 
         quality = None
         preset = None
+        bit_rate = None
 
-        if supports_quality:
+        if policy.supports_quality:
             if self._quality.value() >= 0:
                 quality = self._quality.value()
 
-            if self._preset_combo.currentIndex() > 0:
-                preset = (
-                    self._preset_combo.currentText()
-                )
+        if policy.supports_preset:
+            selected = self._preset_combo.currentText()
 
-        bit_rate = (
-            self._bit_rate.value() * 1_000
-            if self._bit_rate.value() > 0
-            else None
-        )
+            if selected in policy.presets:
+                preset = selected
 
-        if quality is not None:
-            bit_rate = None
+        if (
+                policy.supports_bitrate
+                and quality is None
+                and self._bit_rate.value() > 0
+        ):
+            bit_rate = self._bit_rate.value() * 1_000
 
         return VideoOptions(
             mode=self.mode,
@@ -430,6 +460,23 @@ class VideoOptionsPanel(StreamOptionsPanel):
             height=self._height.value() or None,
             frame_rate=self._frame_rate.value() or None,
         )
+
+    def reset_parameters(self) -> None:
+        """Restore automatic video encoding parameters."""
+
+        with QSignalBlocker(self):
+            self._bit_rate.setValue(0)
+            self._quality.setValue(-1)
+
+            self._preset_combo.setCurrentIndex(0)
+
+            self._width.setValue(0)
+            self._height.setValue(0)
+            self._frame_rate.setValue(0)
+
+            self._update_controls()
+
+        self.options_changed.emit()
 
 
 AUDIO_ENCODERS = (
@@ -482,21 +529,58 @@ class AudioOptionsPanel(StreamOptionsPanel):
         if self.mode != StreamMode.ENCODE:
             return AudioOptions(mode=self.mode)
 
-        bit_rate = self._bit_rate.value()
+        policy = get_audio_encoder_policy(
+            self.encoder
+        )
+
+        bit_rate = None
+
+        if (
+                policy.supports_bitrate
+                and self._bit_rate.value() > 0
+        ):
+            bit_rate = self._bit_rate.value() * 1_000
 
         return AudioOptions(
             mode=self.mode,
             encoder=self.encoder,
-            bit_rate=(
-                bit_rate * 1_000
-                if bit_rate > 0
-                else None
-            ),
+            bit_rate=bit_rate,
             sample_rate=(
-                self._sample_rate.value() or None
+                    self._sample_rate.value() or None
             ),
             channels=self._channels.value() or None,
         )
+
+    def _update_controls(self) -> None:
+        super()._update_controls()
+
+        if not hasattr(self, "_bit_rate"):
+            return
+
+        encoding = (
+            self.mode == StreamMode.ENCODE
+            and self.encoder is not None
+        )
+
+        policy = get_audio_encoder_policy(
+            self.encoder
+        )
+
+        self._bit_rate.setEnabled(
+            encoding and policy.supports_bitrate
+        )
+
+    def reset_parameters(self) -> None:
+        """Restore automatic audio encoding parameters."""
+
+        with QSignalBlocker(self):
+            self._bit_rate.setValue(0)
+            self._sample_rate.setValue(0)
+            self._channels.setValue(0)
+
+            self._update_controls()
+
+        self.options_changed.emit()
 
 
 SUBTITLE_ENCODERS = (

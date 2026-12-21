@@ -27,6 +27,11 @@ from xenon.services.ffmpeg_capabilities import (
 )
 from xenon.tools.ffmpeg_locator import FFmpegLocator
 
+from xenon.services.ytdlp_availability import (
+    YtDlpAvailabilityService,
+)
+from xenon.tools.ytdlp_locator import YtDlpLocator
+
 
 class XenonApplication:
     def __init__(self, argv: list[str]) -> None:
@@ -83,6 +88,19 @@ class XenonApplication:
             task_manager=self.task_manager,
         )
 
+        self.ytdlp_locator = YtDlpLocator(
+            managed_directory=(
+                    self.data_directory / "tools" / "yt-dlp"
+            ),
+        )
+
+        self._ytdlp_availability_service = (
+            YtDlpAvailabilityService(
+                event_bus=self.event_bus,
+                locator=self.ytdlp_locator,
+            )
+        )
+
         self.shell: Shell | None = None
 
     def run(self) -> int:
@@ -97,6 +115,9 @@ class XenonApplication:
                 self._ffmpeg_capability_service
             ),
             conversion_service=self._conversion_service,
+            ytdlp_availability_service=(
+                self._ytdlp_availability_service
+            ),
         )
 
         self.shell.show()
@@ -104,7 +125,7 @@ class XenonApplication:
         self._ffmpeg_availability_service.check()
 
         return self.qt_app.exec()
-
+    
     @staticmethod
     def _configure_metadata() -> None:
         QCoreApplication.setApplicationName(APPLICATION_NAME)

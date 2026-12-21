@@ -97,6 +97,12 @@ class FFmpegAvailabilityService(QObject):
             )
         )
 
+        if self._closing:
+            self._worker = None
+            self._availability = FFmpegAvailability()
+
+            return False
+
         self._thread_pool.start(worker)
 
         return True

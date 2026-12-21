@@ -63,3 +63,27 @@ class FFmpegCapabilityError(FFmpegError):
 
 class FFmpegVerificationError(FFmpegExecutionError):
     """The generated media failed output verification."""
+
+
+class YtDlpError(ExternalToolError):
+    """Base error for yt-dlp operations."""
+
+
+class YtDlpNotFoundError(YtDlpError):
+    """No valid yt-dlp installation was found."""
+
+
+class YtDlpExecutionError(YtDlpError):
+    """yt-dlp execution failed."""
+
+
+class YtDlpExtractionError(YtDlpError):
+    """Media information extraction failed."""
+
+
+class YtDlpParseError(YtDlpExtractionError):
+    """yt-dlp returned invalid or unexpected information."""
+
+
+class YtDlpVerificationError(YtDlpExecutionError):
+    """The downloaded media failed output verification."""

@@ -72,17 +72,28 @@ class EventBus:
         )
 
     def publish(self, event: Event) -> None:
-        callbacks = tuple(
-            self._subscribers[type(event)].values()
+        event_type = type(event)
+
+        subscription_ids = tuple(
+            self._subscribers.get(event_type, ())
         )
 
-        for callback in callbacks:
+        for subscription_id in subscription_ids:
+            callback = self._subscribers.get(
+                event_type,
+                {},
+            ).get(subscription_id)
+
+            if callback is None:
+                continue
+
             try:
                 callback(event)
+
             except Exception:
                 logger.exception(
                     "Subscriber failed while handling event %s",
-                    type(event).__name__,
+                    event_type.__name__,
                 )
 
     def _unsubscribe(

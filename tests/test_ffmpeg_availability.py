@@ -388,3 +388,120 @@ def test_shutdown_during_discovery(
         release.set()
 
     assert service.shutdown(timeout=5000)
+
+
+def test_shutdown_during_checking_event(
+    availability_service,
+):
+    service, locator, event_bus = availability_service
+
+    shutdown_results = []
+
+    def on_availability_changed(event):
+        if service.availability.is_checking:
+            shutdown_results.append(
+                service.shutdown(timeout=0)
+            )
+
+    event_bus.subscribe(
+        FFmpegAvailabilityChanged,
+        on_availability_changed,
+    )
+
+    assert not service.check()
+
+    assert shutdown_results == [True]
+
+    assert (
+        service.availability.status
+        == ToolAvailabilityStatus.UNCHECKED
+    )
+
+    assert service._worker is None
+
+    assert not service.check()
+    assert not service.refresh()
+
+    locator.locate.assert_not_called()
+
+
+def test_reentrant_refresh_rejected(
+    availability_service,
+):
+    service, locator, event_bus = availability_service
+
+    refresh_results = []
+
+    def on_availability_changed(event):
+        if service.availability.is_checking:
+            refresh_results.append(
+                service.refresh()
+            )
+
+    event_bus.subscribe(
+        FFmpegAvailabilityChanged,
+        on_availability_changed,
+    )
+
+    assert service.check()
+
+    wait_for_discovery(service)
+
+    assert refresh_results == [False]
+
+    locator.locate.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "fails",
+    [False, True],
+)
+def test_late_result_ignored_after_shutdown(
+    availability_service,
+    installation,
+    qt_app,
+    fails,
+):
+    service, locator, event_bus = availability_service
+
+    release = Event()
+
+    def discover():
+        if not release.wait(timeout=5):
+            raise TimeoutError(
+                "Test worker timed out."
+            )
+
+        if fails:
+            raise RuntimeError("discovery failed")
+
+        return installation
+
+    locator.locate.side_effect = discover
+
+    callback = Mock()
+
+    event_bus.subscribe(
+        FFmpegAvailabilityChanged,
+        callback,
+    )
+
+    try:
+        assert service.check()
+
+        snapshot = service.availability
+
+        assert not service.shutdown(timeout=0)
+
+    finally:
+        release.set()
+
+    assert service.shutdown(timeout=5000)
+
+    qt_app.processEvents()
+
+    assert service.availability is snapshot
+
+    callback.assert_called_once()
+
+    assert service._worker is None

@@ -24,6 +24,11 @@ from xenon.services.ffmpeg_capabilities import (
 )
 from xenon.services.media_probe import MediaProbeService
 
+from xenon.core.tool_availability import YtDlpAvailability
+from xenon.services.ytdlp_availability import (
+    YtDlpAvailabilityService,
+)
+
 
 @pytest.fixture
 def shell_context(qt_app):
@@ -58,6 +63,16 @@ def shell_context(qt_app):
         spec=ConversionService
     )
 
+    ytdlp_availability_service = Mock(
+        spec=YtDlpAvailabilityService
+    )
+
+    ytdlp_availability_service.availability = (
+        YtDlpAvailability()
+    )
+
+    ytdlp_availability_service.shutdown.return_value = True
+
     shell = Shell(
         event_bus=event_bus,
         task_manager=manager,
@@ -65,6 +80,7 @@ def shell_context(qt_app):
         ffmpeg_availability_service=availability_service,
         ffmpeg_capability_service=capability_service,
         conversion_service=conversion_service,
+        ytdlp_availability_service=ytdlp_availability_service,
     )
 
     yield (
@@ -80,6 +96,9 @@ def shell_context(qt_app):
 
     capability_service.shutdown.side_effect = None
     capability_service.shutdown.return_value = True
+
+    ytdlp_availability_service.shutdown.side_effect = None
+    ytdlp_availability_service.shutdown.return_value = True
 
     shell.close()
     shell.deleteLater()
@@ -414,3 +433,393 @@ def test_conversion_task_updates_home_metrics(
 
     assert shell._home_page._active_card.value == "0"
     assert shell._home_page._completed_card.value == "1"
+
+
+def test_shutdown_waits_for_task_manager(
+    shell_context,
+    monkeypatch,
+):
+    shell, manager, *_ = shell_context
+
+    with monkeypatch.context() as patch:
+        shutdown = Mock(return_value=False)
+
+        patch.setattr(
+            manager,
+            "shutdown",
+            shutdown,
+        )
+
+        event = QCloseEvent()
+
+        shell.closeEvent(event)
+
+        shutdown.assert_called_once_with(timeout=0)
+
+        assert not event.isAccepted()
+        assert shell._shutdown_timer.isActive()
+
+        assert not shell._convert_page._disposed
+
+
+def test_shutdown_checks_discovery_while_tasks_running(
+    shell_context,
+    monkeypatch,
+):
+    (
+        shell,
+        manager,
+        availability_service,
+        capability_service,
+        _,
+    ) = shell_context
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            manager,
+            "shutdown",
+            Mock(return_value=False),
+        )
+
+        event = QCloseEvent()
+
+        shell.closeEvent(event)
+
+        availability_service.shutdown.assert_called_once_with(
+            timeout=0
+        )
+
+        capability_service.shutdown.assert_called_once_with(
+            timeout=0
+        )
+
+        assert not event.isAccepted()
+
+
+def test_shutdown_disposes_page_after_tasks_stop(
+    shell_context,
+    monkeypatch,
+):
+    shell, manager, *_ = shell_context
+
+    with monkeypatch.context() as patch:
+        shutdown = Mock(
+            side_effect=[False, True]
+        )
+
+        patch.setattr(
+            manager,
+            "shutdown",
+            shutdown,
+        )
+
+        first = QCloseEvent()
+        second = QCloseEvent()
+
+        shell.closeEvent(first)
+
+        assert not first.isAccepted()
+        assert not shell._convert_page._disposed
+
+        shell.closeEvent(second)
+
+        assert second.isAccepted()
+        assert shell._convert_page._disposed
+
+        assert not shell._shutdown_timer.isActive()
+
+        assert shutdown.call_count == 2
+
+
+def test_shutdown_releases_conversion_subscriptions(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    page = shell._convert_page
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    assert event.isAccepted()
+
+    assert page._disposed
+
+    assert page._task_subscriptions == ()
+
+    assert page._capability_subscription is None
+
+    assert not page._capabilities_pending
+
+
+def test_ytdlp_availability_service_injected(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    assert isinstance(
+        shell._ytdlp_availability_service,
+        YtDlpAvailabilityService,
+    )
+
+
+def test_ytdlp_discovery_not_started_during_construction(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    service.check.assert_not_called()
+    service.refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "page_id",
+    [
+        PageId.HOME,
+        PageId.INSPECT,
+        PageId.CONVERT,
+        PageId.TASKS,
+        PageId.DOWNLOAD,
+    ],
+)
+def test_navigation_does_not_start_ytdlp_discovery(
+    shell_context,
+    page_id,
+):
+    shell, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    shell.navigate(page_id)
+
+    service.check.assert_not_called()
+    service.refresh.assert_not_called()
+
+
+def test_shutdown_stops_ytdlp_availability_service(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    service.shutdown.assert_called_once_with(
+        timeout=0
+    )
+
+    assert event.isAccepted()
+
+
+def test_shutdown_waits_for_ytdlp_discovery(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    service.shutdown.return_value = False
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    assert not event.isAccepted()
+    assert shell._closing
+    assert shell._shutdown_timer.isActive()
+
+    assert not shell._sidebar.isEnabled()
+    assert not shell._workspace.isEnabled()
+
+
+def test_shutdown_completes_after_ytdlp_discovery(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    service.shutdown.side_effect = [
+        False,
+        True,
+    ]
+
+    first = QCloseEvent()
+    second = QCloseEvent()
+
+    shell.closeEvent(first)
+
+    assert not first.isAccepted()
+    assert shell._shutdown_timer.isActive()
+
+    shell.closeEvent(second)
+
+    assert second.isAccepted()
+    assert not shell._shutdown_timer.isActive()
+
+    assert service.shutdown.call_count == 2
+
+
+def test_ytdlp_shutdown_defers_page_disposal(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    service.shutdown.return_value = False
+
+    page = shell._convert_page
+
+    subscriptions = page._task_subscriptions
+
+    shell.closeEvent(QCloseEvent())
+
+    assert not page._disposed
+
+    assert all(
+        subscription.active
+        for subscription in subscriptions
+    )
+
+    assert page._capability_subscription.active
+
+
+def test_ytdlp_shutdown_releases_page_subscriptions(
+    shell_context,
+):
+    shell, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    service.shutdown.side_effect = [
+        False,
+        True,
+    ]
+
+    page = shell._convert_page
+
+    subscriptions = page._task_subscriptions
+
+    capability_subscription = (
+        page._capability_subscription
+    )
+
+    shell.closeEvent(QCloseEvent())
+
+    assert not page._disposed
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    assert event.isAccepted()
+    assert page._disposed
+
+    assert all(
+        not subscription.active
+        for subscription in subscriptions
+    )
+
+    assert not capability_subscription.active
+
+
+def test_ytdlp_shutdown_attempted_while_tasks_running(
+    shell_context,
+    monkeypatch,
+):
+    shell, manager, *_ = shell_context
+
+    service = shell._ytdlp_availability_service
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            manager,
+            "shutdown",
+            Mock(return_value=False),
+        )
+
+        event = QCloseEvent()
+
+        shell.closeEvent(event)
+
+        service.shutdown.assert_called_once_with(
+            timeout=0
+        )
+
+        assert not event.isAccepted()
+
+
+@pytest.mark.parametrize(
+    "service_index",
+    [2, 3],
+)
+def test_ytdlp_shutdown_attempted_while_ffmpeg_running(
+    shell_context,
+    service_index,
+):
+    shell, *_ = shell_context
+
+    ffmpeg_service = shell_context[service_index]
+
+    ffmpeg_service.shutdown.return_value = False
+
+    service = shell._ytdlp_availability_service
+
+    event = QCloseEvent()
+
+    shell.closeEvent(event)
+
+    service.shutdown.assert_called_once_with(
+        timeout=0
+    )
+
+    assert not event.isAccepted()
+
+
+def test_all_shutdown_operations_attempted_when_ytdlp_busy(
+    shell_context,
+    monkeypatch,
+):
+    (
+        shell,
+        manager,
+        availability_service,
+        capability_service,
+        _,
+    ) = shell_context
+
+    ytdlp_service = shell._ytdlp_availability_service
+
+    ytdlp_service.shutdown.return_value = False
+
+    with monkeypatch.context() as patch:
+        task_shutdown = Mock(return_value=True)
+
+        patch.setattr(
+            manager,
+            "shutdown",
+            task_shutdown,
+        )
+
+        event = QCloseEvent()
+
+        shell.closeEvent(event)
+
+        for shutdown in (
+            task_shutdown,
+            availability_service.shutdown,
+            capability_service.shutdown,
+            ytdlp_service.shutdown,
+        ):
+            shutdown.assert_called_once_with(
+                timeout=0
+            )
+
+        assert not event.isAccepted()

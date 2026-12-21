@@ -799,3 +799,125 @@ def test_request_uses_recommended_encoders(
 
     assert request.audio.mode == StreamMode.ENCODE
     assert request.audio.encoder == "libopus"
+
+
+def test_encode_mode_survives_incompatible_encoder(
+    compatibility,
+):
+    page, *_ = compatibility
+
+    inspect_source(compatibility)
+
+    page._video_panel.set_mode(StreamMode.ENCODE)
+    page._video_panel.set_encoder("libx264")
+
+    select_container(page, ".webm")
+
+    assert page._video_panel.mode == StreamMode.ENCODE
+
+    assert (
+        page._video_panel.encoder
+        == "libvpx-vp9"
+    )
+
+
+def test_encode_mode_survives_copy_compatible_container(
+    compatibility,
+):
+    page, *_ = compatibility
+
+    inspect_source(compatibility)
+
+    select_container(page, ".webm")
+
+    page._video_panel.set_mode(StreamMode.ENCODE)
+    page._video_panel.set_encoder("libvpx-vp9")
+
+    select_container(page, ".mp4")
+
+    assert page._video_panel.mode == StreamMode.ENCODE
+    assert page._video_panel.encoder == "libx264"
+
+
+def test_forced_discard_restores_encode_mode(
+    compatibility,
+):
+    page, *_ = compatibility
+
+    inspect_source(compatibility)
+
+    page._video_panel.set_mode(StreamMode.ENCODE)
+    page._video_panel.set_encoder("libx265")
+
+    select_container(page, ".mp3")
+
+    assert page._video_panel.mode == StreamMode.DISCARD
+
+    select_container(page, ".mp4")
+
+    assert page._video_panel.mode == StreamMode.ENCODE
+    assert page._video_panel.encoder == "libx265"
+
+
+def test_forced_discard_preserves_encoding_parameters(
+    compatibility,
+):
+    page, *_ = compatibility
+
+    inspect_source(compatibility)
+
+    panel = page._video_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel.set_encoder("libx265")
+
+    panel._quality.setValue(24)
+    panel._preset_combo.setCurrentText("slow")
+    panel._width.setValue(1280)
+
+    previous = panel.options()
+
+    select_container(page, ".mp3")
+    select_container(page, ".mp4")
+
+    assert panel.options() == previous
+
+
+def test_multiple_unsupported_containers_preserve_mode(
+    compatibility,
+):
+    page, *_ = compatibility
+
+    inspect_source(compatibility)
+
+    panel = page._video_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel.set_encoder("libx265")
+
+    select_container(page, ".mp3")
+    select_container(page, ".flac")
+    select_container(page, ".wav")
+    select_container(page, ".mp4")
+
+    assert panel.mode == StreamMode.ENCODE
+    assert panel.encoder == "libx265"
+
+
+def test_forced_discard_restores_compatible_replacement(
+    compatibility,
+):
+    page, *_ = compatibility
+
+    inspect_source(compatibility)
+
+    panel = page._video_panel
+
+    panel.set_mode(StreamMode.ENCODE)
+    panel.set_encoder("libx265")
+
+    select_container(page, ".mp3")
+    select_container(page, ".webm")
+
+    assert panel.mode == StreamMode.ENCODE
+    assert panel.encoder == "libvpx-vp9"

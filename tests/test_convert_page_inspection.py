@@ -681,3 +681,138 @@ def test_dispose_cancels_inspection(
 
     assert task.status == TaskStatus.CANCELLING
     assert not page.is_inspecting
+
+
+def test_dispose_unsubscribes_before_inspection_cancellation(
+    inspection,
+    input_path,
+    monkeypatch,
+):
+    page, manager, *_ = inspection
+
+    page.select_file(input_path)
+
+    task_id = page._probe_task_id
+
+    subscriptions = page._task_subscriptions
+
+    original = manager.request_cancellation
+
+    def cancel(task_id):
+        assert all(
+            not subscription.active
+            for subscription in subscriptions
+        )
+
+        original(task_id)
+
+    cancellation = Mock(side_effect=cancel)
+
+    monkeypatch.setattr(
+        manager,
+        "request_cancellation",
+        cancellation,
+    )
+
+    page.dispose()
+
+    cancellation.assert_called_once_with(task_id)
+
+
+def test_repeated_disposal_cancels_inspection_once(
+    inspection,
+    input_path,
+    monkeypatch,
+):
+    page, manager, *_ = inspection
+
+    page.select_file(input_path)
+
+    task_id = page._probe_task_id
+
+    cancellation = Mock(
+        wraps=manager.request_cancellation
+    )
+
+    monkeypatch.setattr(
+        manager,
+        "request_cancellation",
+        cancellation,
+    )
+
+    page.dispose()
+    page.dispose()
+
+    cancellation.assert_called_once_with(task_id)
+
+
+def test_late_inspection_completion_after_disposal(
+    inspection,
+    input_path,
+):
+    page, manager, *_ = inspection
+
+    page.select_file(input_path)
+
+    task = manager.get(page._probe_task_id)
+
+    assert task is not None
+
+    page.dispose()
+
+    task.result = make_media()
+
+    manager.complete(task.id)
+
+    assert task.status == TaskStatus.COMPLETED
+
+    assert page.media_info is None
+    assert not page.is_inspecting
+
+
+def test_late_inspection_failure_after_disposal(
+    inspection,
+    input_path,
+):
+    page, manager, *_ = inspection
+
+    page.select_file(input_path)
+
+    task = manager.get(page._probe_task_id)
+
+    assert task is not None
+
+    page.dispose()
+
+    manager.fail(
+        task.id,
+        "late inspection failure",
+    )
+
+    assert task.status == TaskStatus.FAILED
+
+    assert page._probe_error is None
+    assert page.media_info is None
+    assert not page.is_inspecting
+
+
+def test_repeated_disposal_does_not_refresh_source_summary(
+    inspection,
+    monkeypatch,
+):
+    page, *_ = inspection
+
+    refresh = Mock(
+        wraps=page._refresh_source_summary
+    )
+
+    monkeypatch.setattr(
+        page,
+        "_refresh_source_summary",
+        refresh,
+    )
+
+    page.dispose()
+    page.dispose()
+
+    refresh.assert_called_once_with()

@@ -558,3 +558,88 @@ def test_unsupported_output_path(
             request,
             capabilities,
         )
+
+
+def test_execution_rejects_invalid_quality(
+    request_model,
+    capabilities,
+):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="libx264",
+            quality=52,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="must be between",
+    ):
+        validate_conversion_execution(
+            request,
+            capabilities,
+        )
+
+
+def test_execution_rejects_conflicting_rate_control(
+    request_model,
+    capabilities,
+):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="libx264",
+            quality=23,
+            bit_rate=2_000_000,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="cannot be combined",
+    ):
+        validate_conversion_execution(
+            request,
+            capabilities,
+        )
+
+
+def test_execution_rejects_lossless_audio_bitrate(
+    request_model,
+    capabilities,
+):
+    capabilities = replace(
+        capabilities,
+        encoders=(
+            *capabilities.encoders,
+            CodecCapability(
+                name="flac",
+                codec_type=CodecType.AUDIO,
+                description="FLAC",
+                flags="A.....",
+            ),
+        ),
+    )
+
+    request = replace(
+        request_model,
+        audio=AudioOptions(
+            mode=StreamMode.ENCODE,
+            encoder="flac",
+            bit_rate=192_000,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Audio bit rate is not supported",
+    ):
+        validate_conversion_execution(
+            request,
+            capabilities,
+        )
+
+    assert not request.output_path.exists()

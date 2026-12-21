@@ -163,13 +163,15 @@ class DropOverlay(QWidget):
         self.hide()
 
     def eventFilter(
-        self,
-        watched: QObject,
-        event: QEvent,
+            self,
+            watched: QObject,
+            event: QEvent,
     ) -> bool:
-        if watched is self._host:
+        host = getattr(self, "_host", None)
+
+        if host is not None and watched is host:
             if event.type() == QEvent.Type.Resize:
-                self.setGeometry(self._host.rect())
+                self.setGeometry(host.rect())
 
             elif event.type() == QEvent.Type.Hide:
                 self.deactivate()

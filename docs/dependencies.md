@@ -6,7 +6,6 @@ this is a list of the dependencies utilized by xenon-122.
 
 - pyside6
 - pillow
-- yt-dlp
 - libtorrent
 - mutagen
 - platformdirs
@@ -17,6 +16,7 @@ this is a list of the dependencies utilized by xenon-122.
 
 - ffmpeg (gyan build)
 - ffprobe
+- yt-dlp
 
 ### Development
 

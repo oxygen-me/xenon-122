@@ -587,3 +587,203 @@ def test_encoder_switch_preserves_quality_without_bitrate(video):
 
     assert video.options().quality == 23
     assert not video._bit_rate.isEnabled()
+
+
+def test_ffv1_disables_bitrate(video):
+    video.set_mode(StreamMode.ENCODE)
+    video.set_encoder("ffv1")
+
+    assert not video._bit_rate.isEnabled()
+    assert not video._quality.isEnabled()
+    assert not video._preset_combo.isEnabled()
+
+    assert video._width.isEnabled()
+    assert video._height.isEnabled()
+    assert video._frame_rate.isEnabled()
+
+
+def test_ffv1_omits_stored_bitrate(video):
+    video.set_mode(StreamMode.ENCODE)
+    video._bit_rate.setValue(2500)
+
+    video.set_encoder("ffv1")
+
+    assert video.options().bit_rate is None
+
+
+def test_ffv1_restores_previous_bitrate(video):
+    video.set_mode(StreamMode.ENCODE)
+    video._bit_rate.setValue(2500)
+
+    video.set_encoder("ffv1")
+    video.set_encoder("libx264")
+
+    assert video._bit_rate.isEnabled()
+    assert video.options().bit_rate == 2_500_000
+
+
+def test_video_policy_preserves_shared_parameters(video):
+    video.set_mode(StreamMode.ENCODE)
+
+    video._width.setValue(1280)
+    video._height.setValue(720)
+    video._frame_rate.setValue(30)
+
+    video.set_encoder("ffv1")
+
+    options = video.options()
+
+    assert options.width == 1280
+    assert options.height == 720
+    assert options.frame_rate == 30
+
+
+def test_video_compatible_encoder_preserves_quality(video):
+    video.set_mode(StreamMode.ENCODE)
+
+    video._quality.setValue(23)
+    video._preset_combo.setCurrentText("slow")
+
+    video.set_encoder("libx265")
+
+    options = video.options()
+
+    assert options.quality == 23
+    assert options.preset == "slow"
+
+
+def test_video_restores_private_parameters(video):
+    video.set_mode(StreamMode.ENCODE)
+
+    video._quality.setValue(23)
+    video._preset_combo.setCurrentText("slow")
+
+    video.set_encoder("ffv1")
+
+    assert video.options().quality is None
+    assert video.options().preset is None
+
+    video.set_encoder("libx264")
+
+    assert video.options().quality == 23
+    assert video.options().preset == "slow"
+
+
+def test_video_policy_refreshes_after_encoder_replacement(
+    video,
+):
+    video.set_mode(StreamMode.ENCODE)
+
+    video.set_encoders(("ffv1",))
+    video.set_encoder("ffv1")
+
+    assert not video._bit_rate.isEnabled()
+    assert not video._quality.isEnabled()
+    assert not video._preset_combo.isEnabled()
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "flac",
+        "alac",
+        "pcm_s16le",
+        "pcm_s24le",
+        "pcm_s32le",
+    ],
+)
+def test_lossless_audio_disables_bitrate(
+    audio,
+    encoder,
+):
+    audio.set_mode(StreamMode.ENCODE)
+    audio.set_encoder(encoder)
+
+    assert not audio._bit_rate.isEnabled()
+
+    assert audio._sample_rate.isEnabled()
+    assert audio._channels.isEnabled()
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "flac",
+        "alac",
+        "pcm_s16le",
+    ],
+)
+def test_lossless_audio_omits_stored_bitrate(
+    audio,
+    encoder,
+):
+    audio.set_mode(StreamMode.ENCODE)
+    audio._bit_rate.setValue(192)
+
+    audio.set_encoder(encoder)
+
+    assert audio.options().bit_rate is None
+
+
+def test_audio_restores_previous_bitrate(audio):
+    audio.set_mode(StreamMode.ENCODE)
+    audio._bit_rate.setValue(192)
+
+    audio.set_encoder("flac")
+    audio.set_encoder("aac")
+
+    assert audio._bit_rate.isEnabled()
+    assert audio.options().bit_rate == 192_000
+
+
+def test_lossless_audio_preserves_shared_parameters(
+    audio,
+):
+    audio.set_mode(StreamMode.ENCODE)
+
+    audio._sample_rate.setValue(48_000)
+    audio._channels.setValue(2)
+
+    audio.set_encoder("flac")
+
+    options = audio.options()
+
+    assert options.sample_rate == 48_000
+    assert options.channels == 2
+
+
+def test_audio_policy_refreshes_after_encoder_replacement(
+    audio,
+):
+    audio.set_mode(StreamMode.ENCODE)
+
+    audio.set_encoders(("flac",))
+    audio.set_encoder("flac")
+
+    assert not audio._bit_rate.isEnabled()
+
+
+def test_audio_policy_encoder_change_emits_once(audio):
+    audio.set_mode(StreamMode.ENCODE)
+    audio._bit_rate.setValue(192)
+
+    callback = Mock()
+
+    audio.options_changed.connect(callback)
+
+    audio.set_encoder("flac")
+
+    callback.assert_called_once_with()
+
+
+def test_video_policy_encoder_change_emits_once(video):
+    video.set_mode(StreamMode.ENCODE)
+    video._quality.setValue(23)
+
+    callback = Mock()
+
+    video.options_changed.connect(callback)
+
+    video.set_encoder("ffv1")
+
+    callback.assert_called_once_with()

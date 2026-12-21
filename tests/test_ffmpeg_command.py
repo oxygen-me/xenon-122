@@ -765,3 +765,119 @@ def test_local_file_protocol_whitelist():
     assert command[index + 1] == "file"
     assert index < command.index("-i")
     assert command.count("-protocol_whitelist") == 1
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    ["flac", "alac", "pcm_s16le"],
+)
+def test_lossless_audio_command(
+    builder,
+    request_model,
+    encoder,
+):
+    request = replace(
+        request_model,
+        audio=AudioOptions(
+            mode=StreamMode.ENCODE,
+            encoder=encoder,
+            sample_rate=48_000,
+            channels=2,
+        ),
+    )
+
+    arguments = builder.build(
+        EXECUTABLE,
+        request,
+    )
+
+    assert argument_value(
+        arguments, "-c:a"
+    ) == encoder
+
+    assert argument_value(
+        arguments, "-ar"
+    ) == "48000"
+
+    assert argument_value(
+        arguments, "-ac"
+    ) == "2"
+
+    assert "-b:a" not in arguments
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    ["flac", "alac", "pcm_s16le"],
+)
+def test_lossless_audio_command_rejects_bitrate(
+    builder,
+    request_model,
+    encoder,
+):
+    request = replace(
+        request_model,
+        audio=AudioOptions(
+            mode=StreamMode.ENCODE,
+            encoder=encoder,
+            bit_rate=192_000,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Audio bit rate is not supported",
+    ):
+        builder.build(
+            EXECUTABLE,
+            request,
+        )
+
+
+def test_ffv1_command(
+    builder,
+    request_model,
+):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="ffv1",
+        ),
+    )
+
+    arguments = builder.build(
+        EXECUTABLE,
+        request,
+    )
+
+    assert argument_value(
+        arguments, "-c:v"
+    ) == "ffv1"
+
+    assert "-b:v" not in arguments
+    assert "-crf" not in arguments
+    assert "-preset" not in arguments
+
+
+def test_ffv1_command_rejects_bitrate(
+    builder,
+    request_model,
+):
+    request = replace(
+        request_model,
+        video=VideoOptions(
+            mode=StreamMode.ENCODE,
+            encoder="ffv1",
+            bit_rate=2_000_000,
+        ),
+    )
+
+    with pytest.raises(
+        ValidationError,
+        match="Video bit rate is not supported",
+    ):
+        builder.build(
+            EXECUTABLE,
+            request,
+        )
