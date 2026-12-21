@@ -196,6 +196,7 @@ class Shell(QMainWindow):
                 self._ffmpeg_capability_service
             ),
             conversion_service=self._conversion_service,
+            media_probe_service=self._media_probe_service,
         )
 
         self.register_page(

@@ -215,6 +215,25 @@ class StreamOptionsPanel(QWidget):
         self._update_controls()
         self.options_changed.emit()
 
+    @property
+    def available_encoders(self) -> tuple[str, ...]:
+        return tuple(
+            self._encoder_combo.itemText(index)
+            for index in range(
+                self._encoder_combo.count()
+            )
+        )
+
+    @property
+    def selected_encoder(self) -> str | None:
+        return (
+            self._encoder_combo.currentText()
+            or None
+        )
+
+    def clear_encoder(self) -> None:
+        self._encoder_combo.setCurrentIndex(-1)
+
 
 VIDEO_ENCODERS = (
     "libx264",

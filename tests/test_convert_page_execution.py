@@ -4,8 +4,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from PySide6.QtCore import QMimeData, QUrl
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtCore import QMimeData, QUrl, QProcess
+from PySide6.QtWidgets import QFileDialog, QApplication
+from PySide6.QtGui import QDesktopServices
 
 from xenon.core.capability_availability import (
     FFmpegCapabilityAvailability,
@@ -879,9 +880,8 @@ def test_result_summary(
     summary = page._result_label.text()
 
     assert str(result.output_path) in summary
-    assert "4,096 bytes" in summary
-    assert "2.50 seconds" in summary
-
+    assert "4.00 KiB" in summary
+    assert "2.50 s" in summary
 
 def test_failed_conversion(
     execution,
@@ -1296,3 +1296,482 @@ def test_execution_dispose_is_idempotent(execution):
     page.dispose()
 
     assert page._task_subscriptions == ()
+
+
+@pytest.fixture
+def completed_output(execution, input_path):
+    page, manager, service = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    destination = page.output_path
+
+    assert destination is not None
+
+    destination.write_bytes(
+        b"\x00" * 4096
+    )
+
+    result = complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    return page, manager, service, result
+
+
+def test_initial_result_actions(execution):
+    page, _, _ = execution
+
+    assert page._result_actions.isHidden()
+
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert not page._copy_output_button.isEnabled()
+
+
+def test_running_conversion_result_actions(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    assert page._result_actions.isHidden()
+
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert not page._copy_output_button.isEnabled()
+
+
+def test_completed_output_actions(
+    completed_output,
+):
+    page, _, _, _ = completed_output
+
+    assert not page._result_actions.isHidden()
+
+    assert page._open_output_button.isEnabled()
+    assert page._reveal_output_button.isEnabled()
+    assert page._copy_output_button.isEnabled()
+
+
+def test_missing_completed_output_actions(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    complete_conversion(
+        page,
+        manager,
+        task,
+    )
+
+    assert not page._result_actions.isHidden()
+
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert page._copy_output_button.isEnabled()
+
+
+def test_removed_output_refreshes_actions(
+    completed_output,
+):
+    page, _, _, result = completed_output
+
+    result.output_path.unlink()
+
+    page._refresh_result_actions()
+
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert page._copy_output_button.isEnabled()
+
+
+def test_open_completed_output(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, result = completed_output
+
+    open_url = Mock(return_value=True)
+
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        open_url,
+    )
+
+    page._open_output_button.click()
+
+    open_url.assert_called_once_with(
+        QUrl.fromLocalFile(
+            str(result.output_path)
+        )
+    )
+
+    assert page._message_label.text() == (
+        "output file open requested"
+    )
+
+
+def test_open_output_failure(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, _ = completed_output
+
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        Mock(return_value=False),
+    )
+
+    page._open_output()
+
+    assert page._message_label.property(
+        "error"
+    ) is True
+
+    assert "Unable to open" in (
+        page._message_label.text()
+    )
+
+
+def test_open_removed_output(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, result = completed_output
+
+    result.output_path.unlink()
+
+    open_url = Mock()
+
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        open_url,
+    )
+
+    page._open_output()
+
+    open_url.assert_not_called()
+
+    assert page._message_label.property(
+        "error"
+    ) is True
+
+    assert not page._open_output_button.isEnabled()
+
+
+def test_open_without_result(
+    execution,
+    monkeypatch,
+):
+    page, _, _ = execution
+
+    open_url = Mock()
+
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        open_url,
+    )
+
+    page._open_output()
+
+    open_url.assert_not_called()
+
+
+def test_reveal_completed_output(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, result = completed_output
+
+    launch = Mock(
+        return_value=(True, 1234)
+    )
+
+    monkeypatch.setattr(
+        QProcess,
+        "startDetached",
+        launch,
+    )
+
+    page._reveal_output_button.click()
+
+    launch.assert_called_once_with(
+        "explorer.exe",
+        [
+            "/select,",
+            str(result.output_path),
+        ],
+    )
+
+    assert page._message_label.text() == (
+        "output location open requested"
+    )
+
+
+def test_reveal_output_failure(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, _ = completed_output
+
+    monkeypatch.setattr(
+        QProcess,
+        "startDetached",
+        Mock(return_value=(False, 0)),
+    )
+
+    page._reveal_output()
+
+    assert page._message_label.property(
+        "error"
+    ) is True
+
+    assert "Unable to launch" in (
+        page._message_label.text()
+    )
+
+
+def test_reveal_removed_output(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, result = completed_output
+
+    result.output_path.unlink()
+
+    launch = Mock()
+
+    monkeypatch.setattr(
+        QProcess,
+        "startDetached",
+        launch,
+    )
+
+    page._reveal_output()
+
+    launch.assert_not_called()
+
+    assert page._message_label.property(
+        "error"
+    ) is True
+
+    assert not page._reveal_output_button.isEnabled()
+
+
+def test_reveal_without_result(
+    execution,
+    monkeypatch,
+):
+    page, _, _ = execution
+
+    launch = Mock()
+
+    monkeypatch.setattr(
+        QProcess,
+        "startDetached",
+        launch,
+    )
+
+    page._reveal_output()
+
+    launch.assert_not_called()
+
+
+def test_copy_completed_output_path(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, result = completed_output
+
+    clipboard = Mock()
+
+    monkeypatch.setattr(
+        QApplication,
+        "clipboard",
+        Mock(return_value=clipboard),
+    )
+
+    page._copy_output_button.click()
+
+    clipboard.setText.assert_called_once_with(
+        str(result.output_path)
+    )
+
+    assert page._message_label.text() == (
+        "output path copied"
+    )
+
+
+def test_copy_removed_output_path(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, result = completed_output
+
+    result.output_path.unlink()
+
+    clipboard = Mock()
+
+    monkeypatch.setattr(
+        QApplication,
+        "clipboard",
+        Mock(return_value=clipboard),
+    )
+
+    page._copy_output_path()
+
+    clipboard.setText.assert_called_once_with(
+        str(result.output_path)
+    )
+
+
+def test_copy_without_result(
+    execution,
+    monkeypatch,
+):
+    page, _, _ = execution
+
+    clipboard = Mock()
+
+    monkeypatch.setattr(
+        QApplication,
+        "clipboard",
+        Mock(return_value=clipboard),
+    )
+
+    page._copy_output_path()
+
+    clipboard.setText.assert_not_called()
+
+def test_configuration_change_hides_result_actions(
+    completed_output,
+):
+    page, _, _, _ = completed_output
+
+    page._preserve_metadata.setChecked(False)
+
+    assert page.conversion_result is None
+    assert page._result_actions.isHidden()
+
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert not page._copy_output_button.isEnabled()
+
+
+def test_new_input_hides_result_actions(
+    completed_output,
+    tmp_path,
+):
+    page, _, _, _ = completed_output
+
+    another = tmp_path / "another.mkv"
+    another.write_bytes(b"another")
+
+    page.select_file(another)
+
+    assert page.conversion_result is None
+    assert page._result_actions.isHidden()
+
+
+def test_new_destination_hides_result_actions(
+    completed_output,
+    tmp_path,
+):
+    page, _, _, _ = completed_output
+
+    page.set_output_path(
+        tmp_path / "another.mp4"
+    )
+
+    assert page.conversion_result is None
+    assert page._result_actions.isHidden()
+
+
+def test_new_conversion_hides_result_actions(
+    completed_output,
+    monkeypatch,
+):
+    page, _, _, _ = completed_output
+
+    monkeypatch.setattr(
+        page,
+        "_confirm_overwrite",
+        Mock(return_value=True),
+    )
+
+    page.start_conversion()
+
+    assert page.is_converting
+    assert page.conversion_result is None
+    assert page._result_actions.isHidden()
+
+
+def test_failed_conversion_has_no_result_actions(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    manager.fail(
+        task.id,
+        "conversion failed",
+    )
+
+    assert page._result_actions.isHidden()
+
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert not page._copy_output_button.isEnabled()
+
+
+def test_cancelled_conversion_has_no_result_actions(
+    execution,
+    input_path,
+):
+    page, manager, _ = execution
+
+    task = begin_conversion(
+        page,
+        manager,
+        input_path,
+    )
+
+    page.cancel_conversion()
+
+    manager.mark_cancelled(task.id)
+
+    assert page._result_actions.isHidden()
+
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert not page._copy_output_button.isEnabled()

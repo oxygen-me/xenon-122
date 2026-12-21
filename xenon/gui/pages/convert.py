@@ -3,14 +3,22 @@
 from pathlib import Path
 from dataclasses import replace
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker
+from PySide6.QtCore import (
+    Qt,
+    Signal,
+    QSignalBlocker,
+    QProcess,
+    QUrl,
+)
 from PySide6.QtGui import (
+    QDesktopServices,
     QDragEnterEvent,
     QDragLeaveEvent,
     QDragMoveEvent,
     QDropEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -28,9 +36,19 @@ from PySide6.QtWidgets import (
 from xenon.core.conversion import (
     ConversionRequest,
     ConversionResult,
+    StreamMode,
 )
 from xenon.core.conversion_validation import (
     validate_conversion_request,
+)
+from xenon.core.conversion_compatibility import (
+    ContainerCompatibility,
+    can_copy_streams,
+    filter_compatible_encoders,
+    get_container_compatibility,
+    recommend_stream_configuration,
+    supports_stream,
+    validate_conversion_compatibility,
 )
 from xenon.core.errors import ValidationError
 from xenon.core.local_paths import validate_local_path
@@ -41,6 +59,9 @@ from xenon.gui.conversion_presentation import (
     get_available_containers,
     get_available_encoders,
     suggest_output_path,
+    format_source_media,
+    format_source_streams,
+    format_conversion_result,
 )
 from xenon.gui.components.stream_options import (
     AudioOptionsPanel,
@@ -70,6 +91,12 @@ from xenon.services.ffmpeg_capabilities import (
 from xenon.core.tasks import TaskManager, TaskStatus
 from xenon.services.conversion import ConversionService
 
+from xenon.core.media import MediaInfo
+from xenon.core.conversion_media_validation import (
+    validate_conversion_media,
+)
+from xenon.services.media_probe import MediaProbeService
+
 
 class ConvertPage(QWidget):
     """Configure media conversion requests."""
@@ -87,8 +114,17 @@ class ConvertPage(QWidget):
             capability_service: FFmpegCapabilityService | None = None,
             task_manager: TaskManager | None = None,
             conversion_service: ConversionService | None = None,
+            media_probe_service: MediaProbeService | None = None,
     ) -> None:
         super().__init__(parent)
+
+        if media_probe_service is not None and (
+            task_manager is None or event_bus is None
+        ):
+            raise ValueError(
+                "Media inspection requires a task manager "
+                "and event bus."
+            )
 
         if capability_service is not None and event_bus is None:
             raise ValueError(
@@ -126,6 +162,19 @@ class ConvertPage(QWidget):
         self._capabilities_pending = False
 
         self.setAcceptDrops(True)
+
+        self._media_probe_service = media_probe_service
+
+        self._media_info: MediaInfo | None = None
+        self._probe_task_id: str | None = None
+        self._probe_starting = False
+        self._probe_error: str | None = None
+
+        self._available_encoders: dict[
+            CodecType, tuple[str, ...]
+        ] = {}
+
+        self._forced_discards: set[CodecType] = set()
 
         self._build_ui()
 
@@ -168,6 +217,30 @@ class ConvertPage(QWidget):
         self._refresh_capability_state()
 
     @property
+    def compatibility_enabled(self) -> bool:
+        return (
+            self._media_probe_service is not None
+            and self._capability_service is not None
+        )
+
+    @property
+    def compatibility_profile(
+        self,
+    ) -> ContainerCompatibility | None:
+        if not self.compatibility_enabled:
+            return None
+
+        if self._container_combo.currentIndex() < 0:
+            return None
+
+        container = self.container
+
+        return get_container_compatibility(
+            container.extension,
+            container.muxer,
+        )
+
+    @property
     def is_converting(self) -> bool:
         return self._active_task_id is not None
 
@@ -204,6 +277,24 @@ class ConvertPage(QWidget):
     @property
     def output_is_custom(self) -> bool:
         return self._output_is_custom
+
+    @property
+    def media_info(self) -> MediaInfo | None:
+        return self._media_info
+
+    @property
+    def is_inspecting(self) -> bool:
+        return (
+            self._probe_starting
+            or self._probe_task_id is not None
+        )
+
+    @property
+    def media_ready(self) -> bool:
+        return (
+            self._media_probe_service is None
+            or self._media_info is not None
+        )
 
     def _build_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
@@ -358,6 +449,57 @@ class ConvertPage(QWidget):
 
         layout.addWidget(hint)
 
+        self._probe_status = QLabel(
+            "Select a file to inspect its media streams."
+        )
+
+        self._probe_status.setProperty(
+            "textRole", "secondary"
+        )
+
+        self._probe_status.setTextFormat(
+            Qt.TextFormat.PlainText
+        )
+
+        self._probe_status.setWordWrap(True)
+
+        self._probe_status.setVisible(
+            self._media_probe_service is not None
+        )
+
+        layout.addWidget(self._probe_status)
+
+        self._probe_progress = QProgressBar()
+        self._probe_progress.setRange(0, 0)
+        self._probe_progress.setTextVisible(False)
+
+        self._probe_progress.setAccessibleName(
+            "Input inspection progress"
+        )
+
+        self._probe_progress.hide()
+
+        layout.addWidget(self._probe_progress)
+
+        self._retry_probe_button = QPushButton(
+            "retry inspection"
+        )
+
+        self._retry_probe_button.setFixedHeight(
+            Dimensions.CONTROL_HEIGHT
+        )
+
+        self._retry_probe_button.clicked.connect(
+            self._start_probe
+        )
+
+        self._retry_probe_button.hide()
+
+        layout.addWidget(
+            self._retry_probe_button,
+            alignment=Qt.AlignmentFlag.AlignRight,
+        )
+
         return section
 
     def _build_output_section(self) -> QWidget:
@@ -501,9 +643,9 @@ class ConvertPage(QWidget):
         )
 
     def select_file(self, path: Path) -> None:
-        """Select an input and generate its suggested output."""
+        """Select and inspect an input media file."""
 
-        if self.is_busy:
+        if self.is_busy or self._probe_starting:
             return
 
         validate_local_path(path)
@@ -538,6 +680,8 @@ class ConvertPage(QWidget):
                 self.container,
             )
 
+        self._invalidate_probe()
+
         self._input_path = path
         self._output_path = output_path
         self._output_is_custom = False
@@ -548,6 +692,8 @@ class ConvertPage(QWidget):
         self._clear_result()
         self._refresh_output_field()
         self._clear_message()
+
+        self._start_probe()
         self._update_controls()
 
         self.input_changed.emit(path)
@@ -659,7 +805,10 @@ class ConvertPage(QWidget):
 
         self.output_changed.emit(self._output_path)
 
-    def _on_container_changed(self, index: int) -> None:
+    def _on_container_changed(
+            self,
+            index: int,
+    ) -> None:
         if index < 0:
             self._output_path = None
             self._output_is_custom = False
@@ -671,6 +820,8 @@ class ConvertPage(QWidget):
             self.container_changed.emit(None)
 
             return
+
+        self._apply_compatibility()
 
         if self._input_path is not None:
             if (
@@ -684,13 +835,20 @@ class ConvertPage(QWidget):
 
                 except (ValidationError, OSError) as error:
                     self.reset_output_path()
-                    self._set_message(str(error))
+
+                    self._set_message(
+                        str(error),
+                        error=True,
+                    )
 
             else:
                 self.reset_output_path()
 
         self._update_controls()
-        self.container_changed.emit(self.container)
+
+        self.container_changed.emit(
+            self.container
+        )
 
     def _refresh_output_field(self) -> None:
         value = (
@@ -712,6 +870,10 @@ class ConvertPage(QWidget):
                 and not busy
         )
 
+        streams_ready = (
+                ready and self.media_ready
+        )
+
         has_containers = (
                 self._container_combo.count() > 0
         )
@@ -720,13 +882,17 @@ class ConvertPage(QWidget):
                 self._container_combo.currentIndex() >= 0
         )
 
-        self.setAcceptDrops(not busy)
+        can_select_input = (
+                not busy and not self._probe_starting
+        )
 
-        if busy:
+        self.setAcceptDrops(can_select_input)
+
+        if not can_select_input:
             self._drop_overlay.deactivate()
 
         self._input_browse_button.setEnabled(
-            not busy
+            can_select_input
         )
 
         self._container_combo.setEnabled(
@@ -744,12 +910,42 @@ class ConvertPage(QWidget):
             and self._output_is_custom
         )
 
-        self._video_panel.setEnabled(ready)
-        self._audio_panel.setEnabled(ready)
-        self._subtitle_panel.setEnabled(ready)
+        profile = self.compatibility_profile
+
+        for codec_type, panel, streams in (
+                self._stream_categories()
+        ):
+            source_supported = (
+                    self._media_info is None
+                    or bool(streams)
+            )
+
+            container_supported = (
+                    not self.compatibility_enabled
+                    or (
+                            profile is not None
+                            and supports_stream(
+                        profile,
+                        codec_type,
+                    )
+                    )
+            )
+
+            panel.setEnabled(
+                streams_ready
+                and source_supported
+                and container_supported
+            )
 
         self._preserve_metadata.setEnabled(
             not busy
+        )
+
+        self._retry_probe_button.setEnabled(
+            not busy
+            and not self.is_inspecting
+            and has_input
+            and self._probe_error is not None
         )
 
         self._capability_refresh_button.setEnabled(
@@ -759,6 +955,16 @@ class ConvertPage(QWidget):
                 self._capability_service
                 .availability.is_checking
             )
+        )
+
+        error = self._configuration_error()
+
+        self._configuration_status.setText(
+            error or ""
+        )
+
+        self._configuration_status.setVisible(
+            error is not None
         )
 
         self._convert_button.setEnabled(
@@ -782,6 +988,7 @@ class ConvertPage(QWidget):
         )
 
         self._update_progress()
+        self._refresh_result_actions()
 
     def _browse_input(self) -> None:
         if self.is_busy:
@@ -985,8 +1192,13 @@ class ConvertPage(QWidget):
     def _build_video_section(self) -> QWidget:
         section, layout = self._create_section("video")
 
+        self._video_source_label = (
+            self._create_source_label()
+        )
+
         self._video_panel = VideoOptionsPanel(section)
 
+        layout.addWidget(self._video_source_label)
         layout.addWidget(self._video_panel)
 
         return section
@@ -994,8 +1206,13 @@ class ConvertPage(QWidget):
     def _build_audio_section(self) -> QWidget:
         section, layout = self._create_section("audio")
 
+        self._audio_source_label = (
+            self._create_source_label()
+        )
+
         self._audio_panel = AudioOptionsPanel(section)
 
+        layout.addWidget(self._audio_source_label)
         layout.addWidget(self._audio_panel)
 
         return section
@@ -1005,10 +1222,15 @@ class ConvertPage(QWidget):
             "subtitles"
         )
 
+        self._subtitle_source_label = (
+            self._create_source_label()
+        )
+
         self._subtitle_panel = SubtitleOptionsPanel(
             section
         )
 
+        layout.addWidget(self._subtitle_source_label)
         layout.addWidget(self._subtitle_panel)
 
         return section
@@ -1075,12 +1297,39 @@ class ConvertPage(QWidget):
                 "Select an input file first."
             )
 
+        if not self.media_ready:
+            raise ValidationError(
+                "Input media inspection must complete first."
+            )
+
         container = self.container
 
         if self._output_path is None:
             raise ValidationError(
                 "Select an output destination first."
             )
+
+        if self.compatibility_enabled:
+            for codec_type, panel, _ in (
+                    self._stream_categories()
+            ):
+                if panel.mode != StreamMode.ENCODE:
+                    continue
+
+                if panel.encoder is None:
+                    raise ValidationError(
+                        f"No compatible {codec_type.value} "
+                        "encoder is selected."
+                    )
+
+                if (
+                        panel.encoder
+                        not in panel.available_encoders
+                ):
+                    raise ValidationError(
+                        f"Encoder '{panel.encoder}' "
+                        "is unavailable."
+                    )
 
         request = ConversionRequest(
             input_path=self._input_path,
@@ -1096,6 +1345,18 @@ class ConvertPage(QWidget):
         )
 
         validate_conversion_request(request)
+
+        if self._media_info is not None:
+            validate_conversion_media(
+                request,
+                self._media_info,
+            )
+
+        if self.compatibility_enabled:
+            validate_conversion_compatibility(
+                request,
+                self._media_info,
+            )
 
         return request
 
@@ -1232,41 +1493,46 @@ class ConvertPage(QWidget):
         self.configuration_changed.emit()
 
     def _apply_capabilities(
-        self,
-        capabilities: FFmpegCapabilities,
+            self,
+            capabilities: FFmpegCapabilities,
     ) -> None:
         self._applying_capabilities = True
 
         try:
-            self._video_panel.set_encoders(
-                get_available_encoders(
+            self._available_encoders = {
+                codec_type: get_available_encoders(
                     capabilities,
+                    codec_type,
+                )
+                for codec_type in (
                     CodecType.VIDEO,
-                )
-            )
-
-            self._audio_panel.set_encoders(
-                get_available_encoders(
-                    capabilities,
                     CodecType.AUDIO,
-                )
-            )
-
-            self._subtitle_panel.set_encoders(
-                get_available_encoders(
-                    capabilities,
                     CodecType.SUBTITLE,
                 )
-            )
+            }
+
+            if not self.compatibility_enabled:
+                for codec_type, panel, _ in (
+                        self._stream_categories()
+                ):
+                    panel.set_encoders(
+                        self._available_encoders[
+                            codec_type
+                        ]
+                    )
 
             self._replace_containers(
-                get_available_containers(capabilities)
+                get_available_containers(
+                    capabilities
+                )
             )
 
+            self._apply_compatibility()
+
             if (
-                self._input_path is not None
-                and self._output_path is None
-                and self._container_combo.currentIndex() >= 0
+                    self._input_path is not None
+                    and self._output_path is None
+                    and self._container_combo.currentIndex() >= 0
             ):
                 self.reset_output_path()
 
@@ -1319,6 +1585,8 @@ class ConvertPage(QWidget):
     def dispose(self) -> None:
         """Release application event subscriptions."""
 
+        self._invalidate_probe()
+
         if self._capability_subscription is not None:
             self._capability_subscription.cancel()
             self._capability_subscription = None
@@ -1332,6 +1600,26 @@ class ConvertPage(QWidget):
         section, layout = self._create_section(
             "conversion"
         )
+
+        self._configuration_status = QLabel()
+
+        self._configuration_status.setProperty(
+            "textRole", "secondary"
+        )
+
+        self._configuration_status.setTextFormat(
+            Qt.TextFormat.PlainText
+        )
+
+        self._configuration_status.setWordWrap(True)
+
+        self._configuration_status.setAccessibleName(
+            "Conversion configuration status"
+        )
+
+        self._configuration_status.hide()
+
+        layout.addWidget(self._configuration_status)
 
         self._convert_button = QPushButton("convert")
         self._cancel_button = QPushButton("cancel")
@@ -1365,6 +1653,7 @@ class ConvertPage(QWidget):
 
         self._progress_bar.setRange(0, 0)
         self._progress_bar.setTextVisible(False)
+
         self._progress_bar.setAccessibleName(
             "Conversion progress"
         )
@@ -1376,8 +1665,7 @@ class ConvertPage(QWidget):
         self._result_label = QLabel()
 
         self._result_label.setProperty(
-            "textRole",
-            "secondary",
+            "textRole", "secondary"
         )
 
         self._result_label.setTextFormat(
@@ -1393,6 +1681,63 @@ class ConvertPage(QWidget):
         self._result_label.hide()
 
         layout.addWidget(self._result_label)
+
+        self._result_actions = QWidget()
+
+        result_layout = QHBoxLayout(
+            self._result_actions
+        )
+
+        result_layout.setContentsMargins(0, 0, 0, 0)
+        result_layout.setSpacing(Spacing.SM)
+
+        self._open_output_button = QPushButton(
+            "open file"
+        )
+
+        self._reveal_output_button = QPushButton(
+            "show in explorer"
+        )
+
+        self._copy_output_button = QPushButton(
+            "copy path"
+        )
+
+        for button, accessible_name, callback in (
+            (
+                self._open_output_button,
+                "Open converted file",
+                self._open_output,
+            ),
+            (
+                self._reveal_output_button,
+                "Show converted file in Explorer",
+                self._reveal_output,
+            ),
+            (
+                self._copy_output_button,
+                "Copy converted file path",
+                self._copy_output_path,
+            ),
+        ):
+            button.setFixedHeight(
+                Dimensions.CONTROL_HEIGHT
+            )
+
+            button.setAccessibleName(
+                accessible_name
+            )
+
+            button.clicked.connect(callback)
+            button.setEnabled(False)
+
+            result_layout.addWidget(button)
+
+        result_layout.addStretch()
+
+        self._result_actions.hide()
+
+        layout.addWidget(self._result_actions)
 
         section.setVisible(
             self._conversion_service is not None
@@ -1635,9 +1980,13 @@ class ConvertPage(QWidget):
         self._update_controls()
 
     def _on_task_finished(
-        self,
-        event: TaskFinished,
+            self,
+            event: TaskFinished,
     ) -> None:
+        if event.task_id == self._probe_task_id:
+            self._finish_probe(event)
+            return
+
         if event.task_id != self._active_task_id:
             return
 
@@ -1664,8 +2013,8 @@ class ConvertPage(QWidget):
 
         elif task.status == TaskStatus.COMPLETED:
             if isinstance(
-                task.result,
-                ConversionResult,
+                    task.result,
+                    ConversionResult,
             ):
                 self._show_result(task.result)
 
@@ -1699,21 +2048,569 @@ class ConvertPage(QWidget):
         self._update_controls()
 
     def _show_result(
-        self,
-        result: ConversionResult,
+            self,
+            result: ConversionResult,
     ) -> None:
         self._conversion_result = result
 
         self._result_label.setText(
-            f"output: {result.output_path}\n"
-            f"size: {result.output_size:,} bytes\n"
-            f"elapsed: {result.elapsed_time:.2f} seconds"
+            format_conversion_result(result)
         )
 
         self._result_label.show()
+
+        self._refresh_result_actions()
 
     def _clear_result(self) -> None:
         self._conversion_result = None
 
         self._result_label.clear()
         self._result_label.hide()
+
+        self._refresh_result_actions()
+
+    def _create_source_label(self) -> QLabel:
+        label = QLabel("Source not inspected.")
+
+        label.setProperty(
+            "textRole", "secondary"
+        )
+
+        label.setTextFormat(
+            Qt.TextFormat.PlainText
+        )
+
+        label.setWordWrap(True)
+
+        label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+
+        label.setVisible(
+            self._media_probe_service is not None
+        )
+
+        return label
+
+    def _invalidate_probe(self) -> None:
+        task_id = self._probe_task_id
+
+        self._probe_task_id = None
+        self._media_info = None
+        self._probe_error = None
+
+        if (
+            task_id is not None
+            and self._task_manager is not None
+        ):
+            task = self._task_manager.get(task_id)
+
+            if (
+                task is not None
+                and task.status == TaskStatus.RUNNING
+            ):
+                self._task_manager.request_cancellation(
+                    task_id
+                )
+
+        self._refresh_source_summary()
+
+    def _start_probe(self) -> None:
+        if (
+            self.is_busy
+            or self.is_inspecting
+            or self._input_path is None
+            or self._media_probe_service is None
+        ):
+            return
+
+        self._media_info = None
+        self._probe_error = None
+        self._probe_starting = True
+
+        self._refresh_source_summary()
+        self._update_controls()
+
+        try:
+            task = self._media_probe_service.submit(
+                self._input_path
+            )
+
+            self._probe_task_id = task.id
+
+        except Exception as error:
+            self._probe_error = (
+                str(error)
+                or type(error).__name__
+            )
+
+        finally:
+            self._probe_starting = False
+
+            self._refresh_source_summary()
+            self._update_controls()
+
+    def _finish_probe(self, event: TaskFinished) -> None:
+        if (
+            event.task_id != self._probe_task_id
+            or self._task_manager is None
+        ):
+            return
+
+        task = self._task_manager.get(event.task_id)
+
+        self._probe_task_id = None
+        self._media_info = None
+        self._probe_error = None
+
+        if task is None:
+            self._probe_error = (
+                "Inspection result is unavailable."
+            )
+
+        elif task.status == TaskStatus.COMPLETED:
+            if isinstance(task.result, MediaInfo):
+                self._media_info = task.result
+                self._apply_source_defaults()
+
+            else:
+                self._probe_error = (
+                    "Inspection returned an invalid result."
+                )
+
+        elif task.status == TaskStatus.CANCELLED:
+            self._probe_error = "Inspection cancelled."
+
+        elif task.status == TaskStatus.FAILED:
+            self._probe_error = (
+                task.error or "Inspection failed."
+            )
+
+        else:
+            self._probe_error = (
+                "Unexpected inspection state."
+            )
+
+        self._refresh_source_summary()
+        self._on_configuration_changed()
+
+    def _apply_source_defaults(self) -> None:
+        if self._media_info is None:
+            return
+
+        self._forced_discards.clear()
+
+        categories = (
+            (
+                self._video_panel,
+                self._media_info.video_streams,
+            ),
+            (
+                self._audio_panel,
+                self._media_info.audio_streams,
+            ),
+            (
+                self._subtitle_panel,
+                self._media_info.subtitle_streams,
+            ),
+        )
+
+        for panel, streams in categories:
+            with QSignalBlocker(panel):
+                panel.set_mode(
+                    StreamMode.COPY
+                    if streams
+                    else StreamMode.DISCARD
+                )
+
+        self._apply_compatibility(
+            reset_modes=True,
+        )
+
+    def _refresh_source_summary(self) -> None:
+        if self._media_probe_service is None:
+            return
+
+        media = self._media_info
+
+        categories = (
+            (
+                self._video_source_label,
+                media.video_streams if media else (),
+            ),
+            (
+                self._audio_source_label,
+                media.audio_streams if media else (),
+            ),
+            (
+                self._subtitle_source_label,
+                media.subtitle_streams if media else (),
+            ),
+        )
+
+        for label, streams in categories:
+            label.setText(
+                format_source_streams(streams)
+                if media is not None
+                else "Source not inspected."
+            )
+
+        if self.is_inspecting:
+            message = "Inspecting input media..."
+
+        elif self._probe_error is not None:
+            message = self._probe_error
+
+        elif media is not None:
+            message = format_source_media(media)
+
+        else:
+            message = (
+                "Select a file to inspect its media streams."
+            )
+
+        self._probe_status.setText(message)
+
+        self._probe_progress.setVisible(
+            self.is_inspecting
+        )
+
+        self._retry_probe_button.setVisible(
+            self._probe_error is not None
+        )
+
+    def _stream_categories(self):
+        media = self._media_info
+
+        return (
+            (
+                CodecType.VIDEO,
+                self._video_panel,
+                media.video_streams if media else (),
+            ),
+            (
+                CodecType.AUDIO,
+                self._audio_panel,
+                media.audio_streams if media else (),
+            ),
+            (
+                CodecType.SUBTITLE,
+                self._subtitle_panel,
+                media.subtitle_streams if media else (),
+            ),
+        )
+
+    def _apply_compatibility(
+        self,
+        *,
+        reset_modes: bool = False,
+    ) -> None:
+        profile = self.compatibility_profile
+
+        if profile is None:
+            return
+
+        if not self.capabilities_ready:
+            return
+
+        previous_applying = self._applying_capabilities
+
+        self._applying_capabilities = True
+
+        try:
+            if reset_modes:
+                self._forced_discards.clear()
+
+            for codec_type, panel, streams in (
+                self._stream_categories()
+            ):
+                available = self._available_encoders.get(
+                    codec_type,
+                    (),
+                )
+
+                compatible = filter_compatible_encoders(
+                    profile,
+                    codec_type,
+                    available,
+                )
+
+                previous_mode = panel.mode
+                previous_encoder = panel.selected_encoder
+
+                with QSignalBlocker(panel):
+                    panel.set_encoders(compatible)
+
+                    if self._media_info is None:
+                        continue
+
+                    codecs = tuple(
+                        stream.codec_name
+                        for stream in streams
+                    )
+
+                    if not streams:
+                        panel.set_mode(
+                            StreamMode.DISCARD
+                        )
+
+                        self._forced_discards.discard(
+                            codec_type
+                        )
+
+                        continue
+
+                    if not supports_stream(
+                        profile,
+                        codec_type,
+                    ):
+                        if (
+                            reset_modes
+                            or previous_mode
+                            != StreamMode.DISCARD
+                        ):
+                            self._forced_discards.add(
+                                codec_type
+                            )
+
+                        panel.set_mode(
+                            StreamMode.DISCARD
+                        )
+
+                        continue
+
+                    was_forced = (
+                        codec_type
+                        in self._forced_discards
+                    )
+
+                    self._forced_discards.discard(
+                        codec_type
+                    )
+
+                    if not reset_modes and not was_forced:
+                        if (
+                            previous_mode
+                            == StreamMode.DISCARD
+                        ):
+                            continue
+
+                        if (
+                            previous_mode == StreamMode.COPY
+                            and can_copy_streams(
+                                profile,
+                                codec_type,
+                                codecs,
+                            )
+                        ):
+                            continue
+
+                        if (
+                            previous_mode == StreamMode.ENCODE
+                            and previous_encoder in compatible
+                        ):
+                            panel.set_encoder(
+                                previous_encoder
+                            )
+
+                            continue
+
+                    recommendation = (
+                        recommend_stream_configuration(
+                            profile,
+                            codec_type,
+                            codecs,
+                            available,
+                        )
+                    )
+
+                    panel.set_mode(
+                        recommendation.mode
+                    )
+
+                    if (
+                        recommendation.mode
+                        == StreamMode.ENCODE
+                    ):
+                        if recommendation.encoder is None:
+                            panel.clear_encoder()
+
+                        else:
+                            panel.set_encoder(
+                                recommendation.encoder
+                            )
+
+        finally:
+            self._applying_capabilities = (
+                previous_applying
+            )
+
+    def _configuration_error(self) -> str | None:
+        if self.is_busy:
+            return None
+
+        if self._input_path is None:
+            return None
+
+        if not self.capabilities_ready:
+            return None
+
+        if not self.media_ready:
+            return None
+
+        try:
+            self.build_request()
+
+        except ValidationError as error:
+            return str(error)
+
+        return None
+
+    def _refresh_result_actions(self) -> None:
+        result = self._conversion_result
+
+        has_result = result is not None
+
+        available = False
+
+        if has_result and not self.is_busy:
+            try:
+                path = result.output_path
+
+                available = (
+                    path.is_file()
+                    and not path.is_symlink()
+                )
+
+            except OSError:
+                available = False
+
+        self._open_output_button.setEnabled(
+            available
+        )
+
+        self._reveal_output_button.setEnabled(
+            available
+        )
+
+        self._copy_output_button.setEnabled(
+            has_result and not self.is_busy
+        )
+
+        self._result_actions.setVisible(
+            has_result
+        )
+
+    def _get_result_output(
+        self,
+    ) -> Path | None:
+        if self.is_busy:
+            return None
+
+        result = self._conversion_result
+
+        if result is None:
+            return None
+
+        path = result.output_path
+
+        try:
+            validate_local_path(path)
+
+            if (
+                not path.is_file()
+                or path.is_symlink()
+            ):
+                raise ValidationError(
+                    "The converted output file "
+                    "is no longer available."
+                )
+
+        except (ValidationError, OSError) as error:
+            self._refresh_result_actions()
+
+            self._set_message(
+                str(error),
+                error=True,
+            )
+
+            return None
+
+        return path
+
+    def _open_output(self) -> None:
+        path = self._get_result_output()
+
+        if path is None:
+            return
+
+        try:
+            opened = QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(path))
+            )
+
+            if not opened:
+                raise OSError(
+                    "Unable to open the converted file."
+                )
+
+        except OSError as error:
+            self._set_message(
+                str(error),
+                error=True,
+            )
+
+            return
+
+        self._set_message(
+            "output file open requested"
+        )
+
+    def _reveal_output(self) -> None:
+        path = self._get_result_output()
+
+        if path is None:
+            return
+
+        try:
+            started, _ = QProcess.startDetached(
+                "explorer.exe",
+                [
+                    "/select,",
+                    str(path),
+                ],
+            )
+
+            if not started:
+                raise OSError(
+                    "Unable to launch File Explorer."
+                )
+
+        except OSError as error:
+            self._set_message(
+                str(error),
+                error=True,
+            )
+
+            return
+
+        self._set_message(
+            "output location open requested"
+        )
+
+    def _copy_output_path(self) -> None:
+        if self.is_busy:
+            return
+
+        result = self._conversion_result
+
+        if result is None:
+            return
+
+        QApplication.clipboard().setText(
+            str(result.output_path)
+        )
+
+        self._set_message(
+            "output path copied"
+        )

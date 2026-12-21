@@ -13,6 +13,7 @@ from xenon.engines.ffmpeg import FFmpegEngine
 from xenon.engines.ffprobe import FFprobeEngine
 from xenon.gui.pages.convert import ConvertPage
 from xenon.services.conversion import ConversionService
+from xenon.services.media_probe import MediaProbeService
 from xenon.services.ffmpeg_capabilities import (
     FFmpegCapabilityService,
 )
@@ -100,6 +101,10 @@ def integration_context(qt_app, tmp_path):
         capability_service=capability_service,
         task_manager=manager,
         conversion_service=conversion_service,
+        media_probe_service=MediaProbeService(
+            engine=FFprobeEngine(locator),
+            task_manager=manager,
+        ),
     )
 
     try:
@@ -163,6 +168,16 @@ def test_real_audio_conversion(
 
     page.select_file(wav_input)
 
+    wait_until(
+        lambda: not page.is_inspecting,
+        timeout=120_000,
+    )
+
+    assert page.media_ready
+    assert page.media_info is not None
+
+    assert len(page.media_info.audio_streams) == 1
+
     container_index = next(
         index
         for index in range(
@@ -178,17 +193,17 @@ def test_real_audio_conversion(
         container_index
     )
 
-    page._video_panel.set_mode(
+    assert page._video_panel.mode == (
         StreamMode.DISCARD
     )
 
-    page._audio_panel.set_mode(
+    assert page._audio_panel.mode == (
         StreamMode.ENCODE
     )
 
-    page._audio_panel.set_encoder("flac")
+    assert page._audio_panel.encoder == "flac"
 
-    page._subtitle_panel.set_mode(
+    assert page._subtitle_panel.mode == (
         StreamMode.DISCARD
     )
 
@@ -216,7 +231,10 @@ def test_real_audio_conversion(
     task = manager.get(task_id)
 
     assert task is not None
-    assert task.status == TaskStatus.COMPLETED, task.error
+
+    assert task.status == (
+        TaskStatus.COMPLETED
+    ), task.error
 
     assert task.progress == 100
 
@@ -238,6 +256,16 @@ def test_real_audio_conversion(
 
     assert page._message_label.text() == (
         "conversion complete"
+    )
+
+    assert not page._result_actions.isHidden()
+
+    assert page._open_output_button.isEnabled()
+    assert page._reveal_output_button.isEnabled()
+    assert page._copy_output_button.isEnabled()
+
+    assert str(destination) in (
+        page._result_label.text()
     )
 
     media = FFprobeEngine(locator).probe(
