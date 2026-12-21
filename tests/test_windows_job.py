@@ -1,6 +1,7 @@
 """Tests for Windows Job Object ownership."""
 
 import ctypes
+import logging
 
 from unittest.mock import Mock
 
@@ -327,3 +328,194 @@ def test_native_structure_layout():
     assert ctypes.sizeof(
         windows_job._IoCounters
     ) == 48
+
+
+def test_configuration_failure_preserved_when_close_fails(
+    kernel32,
+    caplog,
+):
+    original = OSError("Configuration failed")
+    secondary = OSError("Closure failed")
+
+    kernel32.SetInformationJobObject.side_effect = (
+        original
+    )
+
+    kernel32.CloseHandle.side_effect = secondary
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(OSError) as raised:
+            WindowsJob()
+
+    assert raised.value is original
+
+    kernel32.CloseHandle.assert_called_once_with(
+        100
+    )
+
+    assert "Closure failed" in caplog.text
+
+
+def test_native_configuration_error_preserved(
+    kernel32,
+):
+    def configure(*args):
+        ctypes.set_last_error(5)
+        return 0
+
+    def close(handle):
+        ctypes.set_last_error(6)
+        return 0
+
+    kernel32.SetInformationJobObject.side_effect = (
+        configure
+    )
+
+    kernel32.CloseHandle.side_effect = close
+
+    with pytest.raises(OSError) as raised:
+        WindowsJob()
+
+    assert raised.value.winerror == 5
+
+
+def test_unexpected_configuration_exception(
+    kernel32,
+):
+    original = RuntimeError(
+        "Unexpected configuration failure"
+    )
+
+    kernel32.SetInformationJobObject.side_effect = (
+        original
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        WindowsJob()
+
+    assert raised.value is original
+
+    kernel32.CloseHandle.assert_called_once_with(
+        100
+    )
+
+
+def test_configuration_base_exception(
+    kernel32,
+):
+    original = KeyboardInterrupt()
+
+    kernel32.SetInformationJobObject.side_effect = (
+        original
+    )
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        WindowsJob()
+
+    assert raised.value is original
+
+    kernel32.CloseHandle.assert_called_once_with(
+        100
+    )
+
+
+def test_context_propagates_close_failure(
+    kernel32,
+):
+    job = WindowsJob()
+
+    original = OSError("Closure failed")
+
+    kernel32.CloseHandle.side_effect = original
+
+    with pytest.raises(OSError) as raised:
+        with job:
+            pass
+
+    assert raised.value is original
+
+    assert not job.closed
+
+    kernel32.CloseHandle.side_effect = None
+
+    job.close()
+
+    assert job.closed
+
+
+def test_context_preserves_original_exception(
+    kernel32,
+    caplog,
+):
+    job = WindowsJob()
+
+    original = ValueError("Operation failed")
+
+    kernel32.CloseHandle.side_effect = OSError(
+        "Closure failed"
+    )
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(ValueError) as raised:
+            with job:
+                raise original
+
+    assert raised.value is original
+
+    assert "Closure failed" in caplog.text
+
+    assert not job.closed
+
+    kernel32.CloseHandle.side_effect = None
+
+    job.close()
+
+    assert job.closed
+
+
+def test_context_preserves_base_exception(
+    kernel32,
+):
+    job = WindowsJob()
+
+    original = KeyboardInterrupt()
+
+    kernel32.CloseHandle.side_effect = OSError(
+        "Closure failed"
+    )
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        with job:
+            raise original
+
+    assert raised.value is original
+
+    kernel32.CloseHandle.side_effect = None
+
+    job.close()
+
+    assert job.closed
+
+
+def test_close_can_be_retried_after_failure(
+    kernel32,
+):
+    job = WindowsJob()
+
+    kernel32.CloseHandle.side_effect = [
+        OSError("Closure failed"),
+        1,
+    ]
+
+    with pytest.raises(OSError):
+        job.close()
+
+    assert not job.closed
+    assert job.handle == 100
+
+    job.close()
+    job.close()
+
+    assert job.closed
+
+    assert kernel32.CloseHandle.call_count == 2

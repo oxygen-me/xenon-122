@@ -1,11 +1,13 @@
 """Windows Job Object ownership and process containment."""
 
 import ctypes
+import logging
 
 from ctypes import wintypes
 from types import TracebackType
 from typing import Self
 
+logger = logging.getLogger(__name__)
 
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -112,25 +114,34 @@ class WindowsJob:
 
         self._handle = handle
 
-        information = _ExtendedLimitInformation()
+        try:
+            information = _ExtendedLimitInformation()
 
-        information.BasicLimitInformation.LimitFlags = (
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        )
-
-        if not _kernel32.SetInformationJobObject(
-            handle,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            ctypes.byref(information),
-            ctypes.sizeof(information),
-        ):
-            error = ctypes.WinError(
-                ctypes.get_last_error()
+            information.BasicLimitInformation.LimitFlags = (
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             )
 
-            self.close()
+            if not _kernel32.SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    ctypes.byref(information),
+                    ctypes.sizeof(information),
+            ):
+                raise ctypes.WinError(
+                    ctypes.get_last_error()
+                )
 
-            raise error
+        except BaseException:
+            try:
+                self.close()
+
+            except BaseException:
+                logger.exception(
+                    "Unable to release Windows Job Object "
+                    "after initialization failure."
+                )
+
+            raise
 
     @property
     def closed(self) -> bool:
@@ -195,9 +206,19 @@ class WindowsJob:
         return self
 
     def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
+            self,
+            exc_type: type[BaseException] | None,
+            exc_value: BaseException | None,
+            traceback: TracebackType | None,
     ) -> None:
-        self.close()
+        try:
+            self.close()
+
+        except BaseException:
+            if exc_type is None:
+                raise
+
+            logger.exception(
+                "Unable to close Windows Job Object "
+                "while handling an exception."
+            )
