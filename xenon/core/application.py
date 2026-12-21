@@ -6,6 +6,10 @@ from platformdirs import user_data_dir
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QApplication
 
+from xenon.services.download import DownloadService
+from xenon.services.remote_extraction import RemoteExtractionService
+from xenon.engines.download import DownloadEngine
+from xenon.engines.ytdlp import YtDlpEngine
 from xenon.core.events import EventBus
 from xenon.core.tasks import TaskManager
 from xenon.engines.ffprobe import FFprobeEngine
@@ -101,6 +105,14 @@ class XenonApplication:
             )
         )
 
+        self._remote_extraction_service = RemoteExtractionService(
+            YtDlpEngine(self.ytdlp_locator), self.task_manager,
+        )
+        self._download_service = DownloadService(
+            DownloadEngine(self.ytdlp_locator, self.ffmpeg_locator),
+            self.task_manager,
+        )
+
         self.shell: Shell | None = None
 
     def run(self) -> int:
@@ -115,6 +127,8 @@ class XenonApplication:
                 self._ffmpeg_capability_service
             ),
             conversion_service=self._conversion_service,
+            extraction_service=self._remote_extraction_service,
+            download_service=self._download_service,
             ytdlp_availability_service=(
                 self._ytdlp_availability_service
             ),

@@ -40,6 +40,10 @@ from xenon.core.download_validation import (
     validate_download_request,
 )
 from xenon.core.errors import FileOperationError, ValidationError
+from xenon.core.tool_availability import ToolAvailabilityStatus
+from xenon.core.event_types import FFmpegAvailabilityChanged, YtDlpAvailabilityChanged
+from xenon.services.ffmpeg_availability import FFmpegAvailabilityService
+from xenon.services.ytdlp_availability import YtDlpAvailabilityService
 from xenon.core.events import EventBus
 from xenon.core.remote_media import (
     RemoteFormat,
@@ -73,10 +77,15 @@ class DownloadPage(QWidget):
         extraction_service: RemoteExtractionService,
         download_service: DownloadService,
         parent: QWidget | None = None,
+        *,
+        ffmpeg_availability_service: FFmpegAvailabilityService | None = None,
+        ytdlp_availability_service: YtDlpAvailabilityService | None = None,
     ) -> None:
         super().__init__(parent)
 
         self._disposed = False
+        self._ffmpeg_availability_service = ffmpeg_availability_service
+        self._ytdlp_availability_service = ytdlp_availability_service
         self._task_manager = task_manager
         self._download_service = download_service
         self._active_download: Task | None = None
@@ -102,6 +111,11 @@ class DownloadPage(QWidget):
             event_bus.subscribe(TaskStateChanged, self._on_download_event),
             event_bus.subscribe(TaskFinished, self._on_download_event),
         )
+        self._dependency_subscriptions = (
+            event_bus.subscribe(FFmpegAvailabilityChanged, self._on_dependency_changed),
+            event_bus.subscribe(YtDlpAvailabilityChanged, self._on_dependency_changed),
+        )
+        self._refresh_dependencies()
         self._refresh_extraction_state()
 
     @property
@@ -169,6 +183,7 @@ class DownloadPage(QWidget):
 
         layout.addWidget(heading)
         layout.addWidget(description)
+        layout.addWidget(self._build_dependency_section())
         layout.addWidget(self._build_source_section())
 
         self._media_section = self._build_media_section()
@@ -230,6 +245,68 @@ class DownloadPage(QWidget):
         layout.addWidget(heading)
 
         return section, layout
+
+    def _build_dependency_section(self) -> QWidget:
+        section, layout = self._create_section("dependencies")
+        self._dependency_status = QLabel()
+        self._dependency_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._dependency_status.setWordWrap(True)
+        self._recheck_dependencies_button = QPushButton("recheck dependencies")
+        self._recheck_dependencies_button.clicked.connect(self._recheck_dependencies)
+        layout.addWidget(self._dependency_status)
+        layout.addWidget(self._recheck_dependencies_button)
+        section.setVisible(any(self._dependency_services()))
+        return section
+
+    def _dependency_services(self):
+        return self._ytdlp_availability_service, self._ffmpeg_availability_service
+
+    @property
+    def extraction_dependencies_ready(self) -> bool:
+        service = self._ytdlp_availability_service
+        return service is None or service.availability.is_available
+
+    @property
+    def download_dependencies_ready(self) -> bool:
+        service = self._ffmpeg_availability_service
+        return self.extraction_dependencies_ready and (
+            service is None or service.availability.is_available
+        )
+
+    def _refresh_dependencies(self) -> None:
+        messages = []
+        for name, service in zip(("yt-dlp", "FFmpeg / FFprobe"), self._dependency_services()):
+            if service is None:
+                continue
+            availability = service.availability
+            if availability.is_available:
+                message = "available"
+            elif availability.status == ToolAvailabilityStatus.CHECKING:
+                message = "checking..."
+            elif availability.status == ToolAvailabilityStatus.UNCHECKED:
+                message = "not checked"
+            else:
+                message = "unavailable; install or repair the tools and recheck"
+                if availability.error:
+                    message += f" ({availability.error})"
+            messages.append(f"{name}: {message}")
+        self._dependency_status.setText("\n".join(messages))
+        self._recheck_dependencies_button.setEnabled(
+            not self._disposed and not self.is_downloading and not self.is_extracting
+            and not any(service is not None and service.availability.status == ToolAvailabilityStatus.CHECKING
+                        for service in self._dependency_services())
+        )
+
+    def _on_dependency_changed(self, event) -> None:
+        if not self._disposed:
+            self._update_controls()
+
+    def _recheck_dependencies(self) -> None:
+        if self._disposed or self.is_downloading or self.is_extracting:
+            return
+        for service in self._dependency_services():
+            if service is not None:
+                service.refresh()
 
     def _build_source_section(self) -> QWidget:
         section, layout = self._create_section("source")
@@ -367,6 +444,9 @@ class DownloadPage(QWidget):
         if self._disposed or self.is_extracting or self.is_downloading:
             return
 
+        if not self.extraction_dependencies_ready:
+            return
+
         error = self._url_error()
 
         if error is not None:
@@ -457,6 +537,7 @@ class DownloadPage(QWidget):
             not self._disposed
             and not busy
             and not downloading
+            and self.extraction_dependencies_ready
             and self._url_error() is None
         )
 
@@ -472,6 +553,7 @@ class DownloadPage(QWidget):
         self._selection_section.setEnabled(not self._disposed and not downloading)
         self._destination_section.setEnabled(not self._disposed and not downloading)
         self._refresh_execution_controls()
+        self._refresh_dependencies()
 
     def _set_extraction_status(
         self,
@@ -504,7 +586,7 @@ class DownloadPage(QWidget):
         self._active_download = None
         self._download_result = None
         self._refresh_result_presentation()
-        for subscription in self._download_subscriptions:
+        for subscription in self._download_subscriptions + self._dependency_subscriptions:
             subscription.cancel()
 
         self._extraction.changed.disconnect(
@@ -1195,7 +1277,8 @@ class DownloadPage(QWidget):
 
     @property
     def download_ready(self) -> bool:
-        return not self.is_downloading and self.download_request is not None
+        return (not self.is_downloading and self.download_dependencies_ready
+                and self.download_request is not None)
 
     def _refresh_destination(self) -> None:
         self._update_destination_feedback()
@@ -1264,6 +1347,8 @@ class DownloadPage(QWidget):
 
     def start_download(self) -> None:
         if self._disposed or self.is_downloading or self.is_extracting:
+            return
+        if not self.download_dependencies_ready:
             return
         self._clear_download_feedback()
         request = self.download_request

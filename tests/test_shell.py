@@ -13,6 +13,9 @@ from xenon.core.events import EventBus
 from xenon.core.tasks import Task, TaskManager
 from xenon.core.tool_availability import FFmpegAvailability
 from xenon.gui.navigation import PageId
+from xenon.services.download import DownloadService
+from xenon.services.remote_extraction import RemoteExtractionService
+from xenon.gui.pages.download import DownloadPage
 from xenon.gui.pages.convert import ConvertPage
 from xenon.gui.shell import Shell
 from xenon.services.conversion import ConversionService
@@ -81,6 +84,8 @@ def shell_context(qt_app):
         ffmpeg_capability_service=capability_service,
         conversion_service=conversion_service,
         ytdlp_availability_service=ytdlp_availability_service,
+        extraction_service=Mock(spec=RemoteExtractionService),
+        download_service=Mock(spec=DownloadService),
     )
 
     yield (
@@ -163,7 +168,6 @@ def test_unimplemented_pages_not_registered(shell_context):
     shell, *_ = shell_context
 
     for page_id in (
-        PageId.DOWNLOAD,
         PageId.LIBRARY,
         PageId.SETTINGS,
     ):
@@ -250,7 +254,7 @@ def test_conversion_page_persists_across_navigation(
 def test_unregistered_navigation_ignored(shell_context):
     shell, _, _, service, _ = shell_context
 
-    shell.navigate(PageId.DOWNLOAD)
+    shell.navigate(PageId.LIBRARY)
 
     service.check.assert_not_called()
 
@@ -582,7 +586,6 @@ def test_ytdlp_discovery_not_started_during_construction(
         PageId.INSPECT,
         PageId.CONVERT,
         PageId.TASKS,
-        PageId.DOWNLOAD,
     ],
 )
 def test_navigation_does_not_start_ytdlp_discovery(
@@ -823,3 +826,25 @@ def test_all_shutdown_operations_attempted_when_ytdlp_busy(
             )
 
         assert not event.isAccepted()
+
+def test_download_page_registered_and_injected(shell_context):
+    shell, manager, *_ = shell_context
+    page = shell._download_page
+    assert isinstance(page, DownloadPage)
+    assert shell._workspace.has_page(PageId.DOWNLOAD)
+    assert page._task_manager is manager
+    assert page._download_service is shell._download_service
+
+
+def test_download_navigation_checks_dependencies(shell_context):
+    shell, _, ffmpeg, _, _ = shell_context
+    shell.navigate(PageId.DOWNLOAD)
+    shell._ytdlp_availability_service.check.assert_called_once_with()
+    ffmpeg.check.assert_called_once_with()
+
+
+def test_download_disposed_on_shutdown(shell_context):
+    shell, *_ = shell_context
+    shell.closeEvent(QCloseEvent())
+    assert shell._download_page._disposed
+    assert all(not sub.active for sub in shell._download_page._dependency_subscriptions)

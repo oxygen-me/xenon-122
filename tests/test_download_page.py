@@ -1812,3 +1812,18 @@ def test_result_desktop_action(completed_page, monkeypatch, action, outcome):
     assert page._download_status.text() == "download complete"
     assert page.download_result is not None
     assert not page._result_section.isHidden()
+
+
+@pytest.mark.parametrize("yt_ready,ff_ready", [(False, False), (True, False), (False, True), (True, True)])
+def test_dependency_readiness(page, manager, qtbot, yt_ready, ff_ready):
+    page.set_url(URL)
+    page.start_extraction()
+    wait_for_idle(qtbot, page, manager)
+    page._ytdlp_availability_service = Mock()
+    page._ffmpeg_availability_service = Mock()
+    page._ytdlp_availability_service.availability.is_available = yt_ready
+    page._ffmpeg_availability_service.availability.is_available = ff_ready
+    page._update_controls()
+    assert page.extraction_dependencies_ready == yt_ready
+    assert page.download_dependencies_ready == (yt_ready and ff_ready)
+    assert page._extract_button.isEnabled() == yt_ready

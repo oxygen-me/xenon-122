@@ -38,6 +38,9 @@ from xenon.services.ytdlp_availability import (
     YtDlpAvailabilityService,
 )
 
+from xenon.services.download import DownloadService
+from xenon.services.remote_extraction import RemoteExtractionService
+from xenon.gui.pages.download import DownloadPage
 from xenon.gui.pages.convert import ConvertPage
 from xenon.services.conversion import ConversionService
 
@@ -54,6 +57,8 @@ class Shell(QMainWindow):
             ffmpeg_capability_service: FFmpegCapabilityService,
             conversion_service: ConversionService,
             ytdlp_availability_service: YtDlpAvailabilityService,
+            extraction_service: RemoteExtractionService,
+            download_service: DownloadService,
     ) -> None:
         super().__init__()
 
@@ -75,6 +80,8 @@ class Shell(QMainWindow):
             ytdlp_availability_service
         )
 
+        self._extraction_service = extraction_service
+        self._download_service = download_service
         self._closing = False
 
         self._shutdown_timer = QTimer(self)
@@ -212,6 +219,16 @@ class Shell(QMainWindow):
             self._convert_page,
         )
 
+        self._download_page = DownloadPage(
+            event_bus=self._event_bus,
+            task_manager=self._task_manager,
+            extraction_service=self._extraction_service,
+            download_service=self._download_service,
+            ffmpeg_availability_service=self._ffmpeg_availability_service,
+            ytdlp_availability_service=self._ytdlp_availability_service,
+        )
+        self.register_page(PageId.DOWNLOAD, self._download_page)
+
         self._tasks_page = TasksPage(
             event_bus=self._event_bus,
             task_manager=self._task_manager,
@@ -250,6 +267,9 @@ class Shell(QMainWindow):
 
         if page_id == PageId.CONVERT:
             self._ffmpeg_capability_service.check()
+        elif page_id == PageId.DOWNLOAD:
+            self._ytdlp_availability_service.check()
+            self._ffmpeg_availability_service.check()
 
     def _navigate_to_tasks(self) -> None:
         self.navigate(PageId.TASKS)
@@ -407,6 +427,7 @@ class Shell(QMainWindow):
 
         self._inspect_page.dispose()
         self._convert_page.dispose()
+        self._download_page.dispose()
         self._tasks_page.dispose()
         self._home_page.dispose()
 
