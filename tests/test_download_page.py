@@ -1383,3 +1383,82 @@ def test_dispose_clears_presentation(
     assert page._media_section.isHidden()
     assert page._formats_section.isHidden()
     assert page._formats_table.rowCount() == 0
+
+def test_selection_initially_hidden(page):
+    assert page.selection is None
+    assert page._selection_section.isHidden()
+
+
+def test_selection_automatic(page, manager, qtbot):
+    extract_media(page, manager, qtbot)
+    assert not page._selection_section.isHidden()
+    assert page.selection is not None
+    assert page.selection.format_ids == ("18",)
+    assert page.selection.container.extension == ".mp4"
+
+
+def test_manual_selection_requires_explicit_choice(page, manager, qtbot):
+    extract_media(page, manager, qtbot)
+    page._method_combo.setCurrentIndex(1)
+    assert page.selection is None
+    page._primary_combo.setCurrentIndex(page._primary_combo.findData("18"))
+    assert page.selection is not None
+    assert page.selection.format_ids == ("18",)
+
+
+def test_selection_invalidated_by_url(page, manager, qtbot):
+    extract_media(page, manager, qtbot)
+    page.set_url(OTHER_URL)
+    assert page.selection is None
+    assert page._selection_section.isHidden()
+
+
+def test_selection_disposed(page, manager, qtbot):
+    extract_media(page, manager, qtbot)
+    page.dispose()
+    assert page.selection is None
+
+
+def test_selection_pair(page, manager, engine, qtbot):
+    engine.extract.return_value = RemoteMediaInfo(
+        url=URL, media_id="pair", title="Pair", formats=(
+            RemoteFormat(format_id="v", extension="mp4", video_codec="h264", audio_codec="none", file_size=1024),
+            RemoteFormat(format_id="a", extension="m4a", video_codec="none", audio_codec="aac", file_size=1024),
+        ),
+    )
+    extract_media(page, manager, qtbot)
+    assert page.selection is not None
+    assert page.selection.requires_merge
+    page._method_combo.setCurrentIndex(1)
+    page._composition_combo.setCurrentIndex(1)
+    page._primary_combo.setCurrentIndex(page._primary_combo.findData("v"))
+    assert page.selection is None
+    page._audio_combo.setCurrentIndex(page._audio_combo.findData("a"))
+    assert page.selection is not None
+    assert page.selection.format_ids == ("v", "a")
+    assert "~2.00 KiB" in page._selection_summary.text()
+
+
+@pytest.mark.parametrize("index", [1, 2])
+def test_selection_single_stream_rejects_combined(page, manager, qtbot, index):
+    extract_media(page, manager, qtbot)
+    page._mode_combo.setCurrentIndex(index)
+    assert page.selection is None
+
+
+def test_selection_incompatible_container(page, manager, qtbot):
+    extract_media(page, manager, qtbot)
+    page._method_combo.setCurrentIndex(1)
+    page._primary_combo.setCurrentIndex(page._primary_combo.findData("18"))
+    page._container_combo.setCurrentIndex(page._container_combo.findData(".webm"))
+    assert page.selection is None
+    assert "incompatible" in page._selection_summary.text()
+    assert page._formats_table.rowCount() == 1
+
+
+def test_selection_remux(page, manager, qtbot):
+    extract_media(page, manager, qtbot)
+    page._container_combo.setCurrentIndex(page._container_combo.findData(".mkv"))
+    assert page.selection is not None
+    assert page.selection.requires_remux
+    assert "remux" in page._selection_summary.text()

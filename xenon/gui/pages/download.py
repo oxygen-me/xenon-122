@@ -1,8 +1,9 @@
 """Remote media download workspace."""
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QComboBox,
     QLabel,
     QLineEdit,
     QProgressBar,
@@ -18,6 +19,12 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
 )
 
+from xenon.core.conversion_compatibility import CONTAINER_COMPATIBILITY
+from xenon.core.download import DownloadMode
+from xenon.core.download_selection import (
+    DownloadSelection,
+    resolve_download_selection,
+)
 from xenon.core.download_validation import (
     validate_download_url,
 )
@@ -54,6 +61,7 @@ class DownloadPage(QWidget):
         super().__init__(parent)
 
         self._disposed = False
+        self._selection: DownloadSelection | None = None
 
         self._extraction = RemoteExtractionController(
             event_bus=event_bus,
@@ -145,6 +153,10 @@ class DownloadPage(QWidget):
 
         self._media_section.hide()
         self._formats_section.hide()
+
+        self._selection_section = self._build_selection_section()
+        layout.addWidget(self._selection_section)
+        self._selection_section.hide()
 
         layout.addStretch()
 
@@ -855,6 +867,8 @@ class DownloadPage(QWidget):
 
             self._media_section.hide()
             self._formats_section.hide()
+            self._reset_selection()
+            self._selection_section.hide()
 
             return
 
@@ -863,3 +877,136 @@ class DownloadPage(QWidget):
 
         self._media_section.show()
         self._formats_section.show()
+        self._reset_selection()
+        self._selection_section.show()
+
+    @property
+    def selection(self) -> DownloadSelection | None:
+        return self._selection
+
+    def _build_selection_section(self) -> QWidget:
+        section, layout = self._create_section("download configuration")
+        form = QFormLayout()
+        form.setHorizontalSpacing(Spacing.LG)
+        form.setVerticalSpacing(Spacing.SM)
+        self._mode_combo = QComboBox()
+        for label, mode in (
+            ("video + audio", DownloadMode.VIDEO_AUDIO),
+            ("video only", DownloadMode.VIDEO_ONLY),
+            ("audio only", DownloadMode.AUDIO_ONLY),
+        ):
+            self._mode_combo.addItem(label, mode)
+        self._container_combo = QComboBox()
+        self._method_combo = QComboBox()
+        for label, value in (("automatic", "auto"), ("manual", "manual")):
+            self._method_combo.addItem(label, value)
+        self._composition_combo = QComboBox()
+        self._composition_combo.addItem("combined", "combined")
+        self._composition_combo.addItem("separate streams", "pair")
+        self._primary_combo = QComboBox()
+        self._audio_combo = QComboBox()
+        for label, control in (
+            ("mode", self._mode_combo),
+            ("container", self._container_combo),
+            ("selection", self._method_combo),
+            ("stream configuration", self._composition_combo),
+            ("format / video", self._primary_combo),
+            ("audio format", self._audio_combo),
+        ):
+            control.setAccessibleName(label)
+            control.setFixedHeight(Dimensions.CONTROL_HEIGHT)
+            form.addRow(label, control)
+        layout.addLayout(form)
+        self._selection_summary = QLabel()
+        self._selection_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self._selection_summary.setWordWrap(True)
+        layout.addWidget(self._selection_summary)
+        self._mode_combo.currentIndexChanged.connect(self._rebuild_containers)
+        self._container_combo.currentIndexChanged.connect(self._refresh_selection)
+        self._method_combo.currentIndexChanged.connect(self._rebuild_manual_formats)
+        self._composition_combo.currentIndexChanged.connect(self._rebuild_manual_formats)
+        self._primary_combo.currentIndexChanged.connect(self._refresh_selection)
+        self._audio_combo.currentIndexChanged.connect(self._refresh_selection)
+        return section
+
+    def _reset_selection(self) -> None:
+        with QSignalBlocker(self._mode_combo), QSignalBlocker(self._method_combo), QSignalBlocker(self._composition_combo):
+            self._mode_combo.setCurrentIndex(0)
+            self._method_combo.setCurrentIndex(0)
+            self._composition_combo.setCurrentIndex(0)
+        self._rebuild_containers()
+
+    def _rebuild_containers(self) -> None:
+        mode = self._mode_combo.currentData()
+        previous = self._container_combo.currentData()
+        with QSignalBlocker(self._container_combo):
+            self._container_combo.clear()
+            for extension, profile in CONTAINER_COMPATIBILITY.items():
+                if mode != DownloadMode.AUDIO_ONLY and not profile.video.codecs:
+                    continue
+                if mode != DownloadMode.VIDEO_ONLY and not profile.audio.codecs:
+                    continue
+                self._container_combo.addItem(extension, extension)
+            preferred = previous if previous is not None else ".mp4"
+            index = self._container_combo.findData(preferred)
+            if index >= 0:
+                self._container_combo.setCurrentIndex(index)
+        self._rebuild_manual_formats()
+
+    def _rebuild_manual_formats(self) -> None:
+        mode = self._mode_combo.currentData()
+        manual = self._method_combo.currentData() == "manual"
+        combined_mode = mode == DownloadMode.VIDEO_AUDIO
+        pair = combined_mode and self._composition_combo.currentData() == "pair"
+        primary_type = (
+            RemoteFormatType.AUDIO_ONLY if mode == DownloadMode.AUDIO_ONLY
+            else RemoteFormatType.VIDEO_ONLY if pair or mode == DownloadMode.VIDEO_ONLY
+            else RemoteFormatType.VIDEO_AUDIO
+        )
+        media = self._media_info
+        formats = media.formats if media is not None else ()
+        for combo, kind in ((self._primary_combo, primary_type), (self._audio_combo, RemoteFormatType.AUDIO_ONLY)):
+            with QSignalBlocker(combo):
+                combo.clear()
+                combo.addItem("select a format", None)
+                for item in formats:
+                    if item.format_type == kind:
+                        combo.addItem(f"{item.format_id} · {item.extension or 'unknown'} · {self._format_resolution(item)} · {self._format_size(item)}", item.format_id)
+        self._composition_combo.setEnabled(manual and combined_mode)
+        self._primary_combo.setEnabled(manual)
+        self._audio_combo.setEnabled(manual and pair)
+        self._refresh_selection()
+
+    def _refresh_selection(self) -> None:
+        self._selection = None
+        self._selection_summary.clear()
+        media = self._media_info
+        if self._disposed or media is None:
+            return
+        mode = self._mode_combo.currentData()
+        extension = self._container_combo.currentData()
+        ids = ()
+        try:
+            if self._method_combo.currentData() == "manual":
+                primary = self._primary_combo.currentData()
+                if primary is None:
+                    raise ValidationError("Select a format.")
+                ids = (primary,)
+                if mode == DownloadMode.VIDEO_AUDIO and self._composition_combo.currentData() == "pair":
+                    audio = self._audio_combo.currentData()
+                    if audio is None:
+                        raise ValidationError("Select an audio format.")
+                    ids += (audio,)
+            selection = resolve_download_selection(
+                self.url, media, extension=extension, mode=mode, format_ids=ids,
+            )
+        except ValidationError as error:
+            self._selection_summary.setText(str(error))
+            return
+        self._selection = selection
+        processing = "merge" if selection.requires_merge else "remux" if selection.requires_remux else "direct download"
+        size = selection.estimated_size
+        size_text = "unknown" if size is None else self._format_size(RemoteFormat(format_id="summary", **({"approximate_file_size": size} if selection.is_size_estimated else {"file_size": size})))
+        self._selection_summary.setText(
+            f"formats: {', '.join(selection.format_ids)} · size: {size_text} · {processing}"
+        )

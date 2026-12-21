@@ -14,6 +14,7 @@ from xenon.core.download import (
 from xenon.core.download_validation import (
     is_selectable_format_id,
     validate_download_request,
+    validate_download_selection,
 )
 from xenon.core.errors import ValidationError
 from xenon.core.ffmpeg_capabilities import (
@@ -48,11 +49,8 @@ _AUDIO_CODEC_ALIASES = {
 }
 
 
-@dataclass(frozen=True)
-class DownloadPlan:
-    """Resolved format selection and output requirements."""
-
-    request: DownloadRequest
+class _SelectionProperties:
+    """Shared derived properties for selections and plans."""
     formats: tuple[RemoteFormat, ...]
     container: ContainerCompatibility
 
@@ -117,6 +115,23 @@ class DownloadPlan:
                 for item in self.formats
             )
         )
+
+
+@dataclass(frozen=True)
+class DownloadSelection(_SelectionProperties):
+    """Resolved formats independent of an output destination."""
+
+    formats: tuple[RemoteFormat, ...]
+    container: ContainerCompatibility
+
+
+@dataclass(frozen=True)
+class DownloadPlan(_SelectionProperties):
+    """Resolved format selection and output requirements."""
+
+    request: DownloadRequest
+    formats: tuple[RemoteFormat, ...]
+    container: ContainerCompatibility
 
 
 def normalize_remote_codec(
@@ -212,10 +227,10 @@ def is_format_compatible(
 
 
 def _validate_media(
-    request: DownloadRequest,
+    url: str,
     media: RemoteMediaInfo,
 ) -> None:
-    if request.url != media.url:
+    if url != media.url:
         raise ValidationError(
             "Remote media information does not "
             "match the requested URL."
@@ -246,10 +261,11 @@ def _validate_media(
 
 
 def _resolve_container(
-    request: DownloadRequest,
+    extension: str,
+    mode: DownloadMode,
 ) -> ContainerCompatibility:
     container = get_container_compatibility(
-        request.output_path.suffix
+        extension
     )
 
     if container is None:
@@ -257,7 +273,7 @@ def _resolve_container(
             "Unsupported download output format."
         )
 
-    if request.mode in (
+    if mode in (
         DownloadMode.VIDEO_AUDIO,
         DownloadMode.VIDEO_ONLY,
     ):
@@ -267,7 +283,7 @@ def _resolve_container(
                 "support video streams."
             )
 
-    if request.mode in (
+    if mode in (
         DownloadMode.VIDEO_AUDIO,
         DownloadMode.AUDIO_ONLY,
     ):
@@ -331,13 +347,14 @@ def _validate_composition(
 
 
 def _select_explicit_formats(
-    request: DownloadRequest,
+    format_ids: tuple[str, ...],
+    mode: DownloadMode,
     media: RemoteMediaInfo,
     container: ContainerCompatibility,
 ) -> tuple[RemoteFormat, ...]:
     selected: list[RemoteFormat] = []
 
-    for format_id in request.format_ids:
+    for format_id in format_ids:
         format_info = media.find_format(
             format_id
         )
@@ -361,12 +378,12 @@ def _select_explicit_formats(
 
     return _validate_composition(
         tuple(selected),
-        request.mode,
+        mode,
     )
 
 
 def _select_automatic_formats(
-    request: DownloadRequest,
+    mode: DownloadMode,
     media: RemoteMediaInfo,
     container: ContainerCompatibility,
 ) -> tuple[RemoteFormat, ...]:
@@ -394,15 +411,15 @@ def _select_automatic_formats(
     video = find(RemoteFormatType.VIDEO_ONLY)
     audio = find(RemoteFormatType.AUDIO_ONLY)
 
-    if request.mode == DownloadMode.VIDEO_ONLY:
+    if mode == DownloadMode.VIDEO_ONLY:
         if video is not None:
             return (video,)
 
-    elif request.mode == DownloadMode.AUDIO_ONLY:
+    elif mode == DownloadMode.AUDIO_ONLY:
         if audio is not None:
             return (audio,)
 
-    elif request.mode == DownloadMode.VIDEO_AUDIO:
+    elif mode == DownloadMode.VIDEO_AUDIO:
         if video is not None and audio is not None:
             return (video, audio)
 
@@ -419,39 +436,50 @@ def _select_automatic_formats(
     )
 
 
+def resolve_download_selection(
+    url: str,
+    media: RemoteMediaInfo,
+    *,
+    extension: str,
+    mode: DownloadMode = DownloadMode.VIDEO_AUDIO,
+    format_ids: tuple[str, ...] = (),
+) -> DownloadSelection:
+    """Resolve formats without requiring an output path."""
+    validate_download_selection(url, mode, format_ids)
+    _validate_media(url, media)
+
+    if not isinstance(extension, str):
+        raise ValidationError("Unsupported download output format.")
+
+    container = _resolve_container(extension, mode)
+
+    if format_ids:
+        formats = _select_explicit_formats(
+            format_ids, mode, media, container,
+        )
+    else:
+        formats = _select_automatic_formats(mode, media, container)
+
+    return DownloadSelection(formats=formats, container=container)
+
+
 def resolve_download_plan(
     request: DownloadRequest,
     media: RemoteMediaInfo,
 ) -> DownloadPlan:
     """Resolve a download request against extracted metadata."""
-
     validate_download_request(request)
-
-    _validate_media(
-        request,
+    selection = resolve_download_selection(
+        request.url,
         media,
+        extension=request.output_path.suffix,
+        mode=request.mode,
+        format_ids=request.format_ids,
     )
-
-    container = _resolve_container(request)
-
-    if request.format_ids:
-        formats = _select_explicit_formats(
-            request,
-            media,
-            container,
-        )
-
-    else:
-        formats = _select_automatic_formats(
-            request,
-            media,
-            container,
-        )
-
     return DownloadPlan(
         request=request,
-        formats=formats,
-        container=container,
+        formats=selection.formats,
+        container=selection.container,
     )
 
 

@@ -13,6 +13,8 @@ from xenon.core.download import (
 )
 from xenon.core.download_selection import (
     DownloadPlan,
+    DownloadSelection,
+    resolve_download_selection,
     is_format_compatible,
     normalize_remote_codec,
     resolve_download_plan,
@@ -1576,3 +1578,77 @@ def test_case_sensitive_identifiers():
         "best*[format_id=example]"
         "+best*[format_id=EXAMPLE]"
     )
+
+@pytest.mark.parametrize("extension, mode, ids", [
+    (".mp4", DownloadMode.VIDEO_AUDIO, ()),
+    (".webm", DownloadMode.VIDEO_AUDIO, ()),
+    (".mp4", DownloadMode.VIDEO_AUDIO, ("22",)),
+    (".mp4", DownloadMode.VIDEO_AUDIO, ("140", "137")),
+    (".mp4", DownloadMode.VIDEO_ONLY, ()),
+    (".m4a", DownloadMode.AUDIO_ONLY, ()),
+    (".mkv", DownloadMode.VIDEO_AUDIO, ()),
+])
+def test_selection_matches_execution_plan(request_info, media, extension, mode, ids):
+    selection = resolve_download_selection(
+        URL, media, extension=extension, mode=mode, format_ids=ids,
+    )
+    request = replace(request_info, mode=mode, format_ids=ids,
+                      output_path=request_info.output_path.with_suffix(extension))
+    plan = resolve_download_plan(request, media)
+    assert isinstance(selection, DownloadSelection)
+    for name in ("formats", "container", "format_ids", "requires_merge",
+                 "requires_remux", "requires_ffmpeg", "estimated_size", "is_size_estimated"):
+        assert getattr(selection, name) == getattr(plan, name)
+    assert plan.request is request
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"mode": "invalid"},
+    {"format_ids": ["22"]},
+    {"format_ids": ("22", "22")},
+    {"format_ids": ("22+140",)},
+    {"format_ids": ("missing",)},
+    {"format_ids": ("248",)},
+    {"extension": ".unsupported"},
+    {"extension": None},
+    {"mode": DownloadMode.AUDIO_ONLY, "format_ids": ("22",)},
+])
+def test_selection_rejects_invalid_configuration(media, kwargs):
+    options = {"extension": ".mp4", **kwargs}
+    with pytest.raises(ValidationError):
+        resolve_download_selection(URL, media, **options)
+
+
+@pytest.mark.parametrize("url", ["invalid", "https://example.com/other"])
+def test_selection_rejects_invalid_or_mismatched_url(media, url):
+    with pytest.raises(ValidationError):
+        resolve_download_selection(url, media, extension=".mp4")
+
+
+def test_selection_rejects_live_media(media):
+    with pytest.raises(ValidationError):
+        resolve_download_selection(URL, replace(media, is_live=True), extension=".mp4")
+
+
+def test_selection_rejects_duplicate_inventory(media):
+    with pytest.raises(ValidationError):
+        resolve_download_selection(URL, replace(media, formats=media.formats * 2), extension=".mp4")
+
+
+def test_selection_is_frozen(request_info, media):
+    selection = resolve_download_selection(
+        request_info.url,
+        media,
+        extension=".mp4",
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        setattr(selection, "formats", ())
+
+
+def test_plan_positional_constructor_preserved(request_info, media):
+    selection = resolve_download_selection(URL, media, extension=".mp4")
+    plan = DownloadPlan(request_info, selection.formats, selection.container)
+    assert plan.request is request_info
+    assert plan.formats == selection.formats
+    assert plan.container == selection.container

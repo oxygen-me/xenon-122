@@ -98,20 +98,30 @@ def validate_download_request(
 
     _validate_output_path(request.output_path)
 
-    if not isinstance(request.mode, DownloadMode):
-        raise ValidationError(
-            "The download mode is invalid."
-        )
+    _validate_mode(request.mode)
 
     if type(request.overwrite) is not bool:
         raise ValidationError(
             "Overwrite permission must be a boolean."
         )
 
-    _validate_format_ids(
-        request.format_ids,
-        request.mode,
-    )
+    _validate_format_ids(request.format_ids, request.mode)
+
+
+def _validate_mode(mode: DownloadMode) -> None:
+    if not isinstance(mode, DownloadMode):
+        raise ValidationError("The download mode is invalid.")
+
+
+def validate_download_selection(
+    url: str,
+    mode: DownloadMode,
+    format_ids: tuple[str, ...],
+) -> None:
+    """Validate selection inputs without a destination."""
+    validate_download_url(url)
+    _validate_mode(mode)
+    _validate_format_ids(format_ids, mode)
 
 
 def _validate_output_path(path: Path) -> None:
