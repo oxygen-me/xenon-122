@@ -11,10 +11,12 @@ from typing import TextIO
 
 from xenon.core.errors import OperationCancelledError
 from xenon.tools.managed_process import ManagedProcess
-from xenon.tools.process_cleanup import cleanup_process, join_reader, read_owned_stream
+from xenon.tools.process_cleanup import cleanup_process, join_reader
+from xenon.tools.output_limits import read_reporting_errors
 
 
 POLL_INTERVAL = 0.1
+CAPTURE_CHARACTER_LIMIT = 16 * 1024 * 1024
 
 
 def run_managed(
@@ -56,10 +58,11 @@ def run_managed(
         assert process.stderr is not None
 
         stdout_reader = Thread(
-            target=read_owned_stream,
+            target=read_reporting_errors,
             args=(
                 _read_stream,
                 process.stdout,
+                reader_errors,
                 stdout,
                 reader_errors,
             ),
@@ -68,10 +71,11 @@ def run_managed(
         )
 
         stderr_reader = Thread(
-            target=read_owned_stream,
+            target=read_reporting_errors,
             args=(
                 _read_stream,
                 process.stderr,
+                reader_errors,
                 stderr,
                 reader_errors,
             ),
@@ -153,6 +157,7 @@ def _read_stream(
 ) -> None:
     """Consume a redirected output stream."""
 
+    size = 0
     try:
         while True:
             chunk = stream.read(8192)
@@ -160,6 +165,9 @@ def _read_stream(
             if not chunk:
                 break
 
+            size += len(chunk)
+            if size > CAPTURE_CHARACTER_LIMIT:
+                raise OSError(f"Captured output exceeded {CAPTURE_CHARACTER_LIMIT} characters.")
             output.append(chunk)
 
     except Exception as error:

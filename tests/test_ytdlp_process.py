@@ -568,7 +568,7 @@ def test_reader_error_propagation(runner):
 
 def test_reader_failure_is_captured(runner):
     class BrokenStream:
-        def __iter__(self):
+        def readline(self, size):
             raise OSError("Broken stream")
 
     progress = Queue()

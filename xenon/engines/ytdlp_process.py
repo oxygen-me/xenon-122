@@ -1,7 +1,8 @@
 """Execution and monitoring of yt-dlp subprocesses."""
 
 from xenon.tools.managed_process import ManagedProcess
-from xenon.tools.process_cleanup import cleanup_process, join_reader, read_owned_stream
+from xenon.tools.process_cleanup import cleanup_process, join_reader
+from xenon.tools.output_limits import bounded_lines, read_reporting_errors
 
 from collections import deque
 from collections.abc import Callable
@@ -29,6 +30,7 @@ class YtDlpProcessRunner:
     ERROR_HISTORY_LIMIT = 100
     ERROR_LINE_LIMIT = 4096
     PROGRESS_QUEUE_LIMIT = 256
+    PROGRESS_LINE_LIMIT = 16384
 
     def run(
             self,
@@ -72,10 +74,11 @@ class YtDlpProcessRunner:
             assert process.stderr is not None
 
             stdout_reader = Thread(
-                target=read_owned_stream,
+                target=read_reporting_errors,
                 args=(
                     self._read_stream,
                     process.stdout,
+                    reader_errors,
                     progress_queue,
                     reader_errors,
                     errors,
@@ -87,10 +90,11 @@ class YtDlpProcessRunner:
             )
 
             stderr_reader = Thread(
-                target=read_owned_stream,
+                target=read_reporting_errors,
                 args=(
                     self._read_stream,
                     process.stderr,
+                    reader_errors,
                     progress_queue,
                     reader_errors,
                     errors,
@@ -195,7 +199,7 @@ class YtDlpProcessRunner:
         """Consume a subprocess output stream."""
 
         try:
-            for line in stream:
+            for line, truncated in bounded_lines(stream, self.PROGRESS_LINE_LIMIT):
                 line = line.strip()
 
                 if not line:
@@ -204,6 +208,8 @@ class YtDlpProcessRunner:
                 if line.startswith(
                     DOWNLOAD_PROGRESS_PREFIX
                 ):
+                    if truncated:
+                        continue
                     with output_lock:
                         self._enqueue_progress(
                             progress_queue,

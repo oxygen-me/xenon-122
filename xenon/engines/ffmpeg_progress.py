@@ -57,7 +57,8 @@ class FFmpegProgressParser:
             return None
 
         if key != "progress":
-            self._values[key] = value
+            if key in {"frame", "fps", "total_size", "out_time_us", "speed"}:
+                self._values[key] = value
             return None
 
         values = self._values

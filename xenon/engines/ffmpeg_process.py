@@ -2,7 +2,7 @@
 
 from collections import deque
 from collections.abc import Callable
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from threading import Thread
 from typing import TextIO
 
@@ -15,7 +15,8 @@ from xenon.engines.ffmpeg_progress import (
     FFmpegProgressParser,
 )
 from xenon.tools.managed_process import ManagedProcess
-from xenon.tools.process_cleanup import cleanup_process, join_reader, read_owned_stream
+from xenon.tools.process_cleanup import cleanup_process, join_reader
+from xenon.tools.output_limits import bounded_lines, read_reporting_errors
 
 
 class FFmpegProcessRunner:
@@ -23,6 +24,8 @@ class FFmpegProcessRunner:
 
     POLL_INTERVAL = 0.1
     ERROR_HISTORY_LIMIT = 100
+    ERROR_LINE_LIMIT = 4096
+    PROGRESS_QUEUE_LIMIT = 256
 
     def run(
         self,
@@ -48,22 +51,23 @@ class FFmpegProcessRunner:
         failed = True
 
         try:
-            progress_queue: Queue[str] = Queue()
+            progress_queue: Queue[FFmpegProgress] = Queue(maxsize=self.PROGRESS_QUEUE_LIMIT)
+            reader_errors: Queue[Exception] = Queue()
 
             errors: deque[str] = deque(
                 maxlen=self.ERROR_HISTORY_LIMIT
             )
 
-            parser = FFmpegProgressParser()
 
             assert process.stdout is not None
             assert process.stderr is not None
 
             stdout_reader = Thread(
-                target=read_owned_stream,
+                target=read_reporting_errors,
                 args=(
                     self._read_stdout,
                     process.stdout,
+                    reader_errors,
                     progress_queue,
                 ),
                 daemon=True,
@@ -71,10 +75,11 @@ class FFmpegProcessRunner:
             )
 
             stderr_reader = Thread(
-                target=read_owned_stream,
+                target=read_reporting_errors,
                 args=(
                     self._read_stderr,
                     process.stderr,
+                    reader_errors,
                     errors,
                 ),
                 daemon=True,
@@ -91,6 +96,8 @@ class FFmpegProcessRunner:
             while True:
                 self._check_cancellation(is_cancelled)
 
+                self._check_reader_errors(reader_errors)
+
                 if process.poll() is not None:
                     break
 
@@ -102,11 +109,8 @@ class FFmpegProcessRunner:
                 except Empty:
                     continue
 
-                self._dispatch_progress(
-                    parser,
-                    line,
-                    on_progress,
-                )
+                if on_progress is not None:
+                    on_progress(line)
 
             return_code = process.wait(timeout=3.0)
 
@@ -114,6 +118,8 @@ class FFmpegProcessRunner:
 
             for reader in readers:
                 join_reader(reader)
+
+            self._check_reader_errors(reader_errors)
 
             while True:
                 self._check_cancellation(is_cancelled)
@@ -124,11 +130,8 @@ class FFmpegProcessRunner:
                 except Empty:
                     break
 
-                self._dispatch_progress(
-                    parser,
-                    line,
-                    on_progress,
-                )
+                if on_progress is not None:
+                    on_progress(line)
 
             self._check_cancellation(is_cancelled)
 
@@ -152,32 +155,34 @@ class FFmpegProcessRunner:
                 preserve_exception=failed,
             )
 
-    @staticmethod
-    def _read_stdout(
-        stream: TextIO,
-        output: Queue[str],
-    ) -> None:
-        for line in stream:
-            output.put(line)
+    def _read_stdout(self, stream: TextIO, output: Queue[FFmpegProgress]) -> None:
+        parser = FFmpegProgressParser()
+        for line, truncated in bounded_lines(stream, self.ERROR_LINE_LIMIT):
+            if truncated:
+                parser = FFmpegProgressParser()
+                continue
+            progress = parser.feed(line)
+            if progress is not None:
+                try:
+                    output.put_nowait(progress)
+                except Full:
+                    try:
+                        output.get_nowait()
+                    except Empty:
+                        pass
+                    output.put_nowait(progress)
 
-    @staticmethod
-    def _read_stderr(
-        stream: TextIO,
-        output: deque[str],
-    ) -> None:
-        for line in stream:
+    def _read_stderr(self, stream: TextIO, output: deque[str]) -> None:
+        for line, _ in bounded_lines(stream, self.ERROR_LINE_LIMIT):
             output.append(line.rstrip())
 
     @staticmethod
-    def _dispatch_progress(
-        parser: FFmpegProgressParser,
-        line: str,
-        callback: Callable[[FFmpegProgress], None] | None,
-    ) -> None:
-        progress = parser.feed(line)
-
-        if progress is not None and callback is not None:
-            callback(progress)
+    def _check_reader_errors(errors: Queue[Exception]) -> None:
+        try:
+            error = errors.get_nowait()
+        except Empty:
+            return
+        raise FFmpegExecutionError(f"Unable to read FFmpeg output: {error}") from error
 
     @staticmethod
     def _check_cancellation(
