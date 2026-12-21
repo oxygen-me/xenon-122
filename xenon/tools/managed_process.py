@@ -254,24 +254,29 @@ class ManagedProcess:
                     stderr_write,
                 )
 
+                creation_failed = True
                 try:
                     for descriptor in child_descriptors:
-                        os.set_inheritable(
-                            descriptor,
-                            True,
-                        )
+                        os.set_inheritable(descriptor, True)
 
                     self._create_process(
                         child_descriptors,
                         information,
                     )
+                    creation_failed = False
 
                 finally:
+                    reset_failures: list[BaseException] = []
                     for descriptor in child_descriptors:
-                        os.set_inheritable(
-                            descriptor,
-                            False,
-                        )
+                        try:
+                            os.set_inheritable(descriptor, False)
+                        except BaseException as error:
+                            reset_failures.append(error)
+                            logger.exception(
+                                "Unable to reset startup descriptor inheritance."
+                            )
+                    if reset_failures and not creation_failed:
+                        raise reset_failures[0]
 
             self._process_handle = information.hProcess
             self._pid = information.dwProcessId

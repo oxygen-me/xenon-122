@@ -343,8 +343,6 @@ def test_native_assignment_failure_cleanup(
 ):
     from xenon.tools.windows_job import WindowsJob
 
-    before = process_handle_count()
-
     def fail(self, process_handle):
         raise OSError("Assignment failed")
 
@@ -354,16 +352,24 @@ def test_native_assignment_failure_cleanup(
         fail,
     )
 
-    for _ in range(10):
+    command = python_command(
+        "import time; time.sleep(30)"
+    )
+
+    def execute():
         with pytest.raises(
             OSError,
             match="Assignment failed",
         ):
-            ManagedProcess(
-                python_command(
-                    "import time; time.sleep(30)"
-                )
-            )
+            ManagedProcess(command)
+
+    # Warm up the assignment failure path.
+    execute()
+
+    before = process_handle_count()
+
+    for _ in range(10):
+        execute()
 
     after = process_handle_count()
 
@@ -394,19 +400,25 @@ def test_native_handle_count_after_execution():
 
 
 def test_native_handle_count_after_termination():
-    before = process_handle_count()
+    command = python_command(
+        "import time; time.sleep(30)"
+    )
 
-    for _ in range(20):
-        with ManagedProcess(
-            python_command(
-                "import time; time.sleep(30)"
-            )
-        ) as process:
+    def execute():
+        with ManagedProcess(command) as process:
             process.terminate_tree()
 
             assert process.wait(
                 timeout=TIMEOUT
             ) != 0
+
+    # Warm up the termination path.
+    execute()
+
+    before = process_handle_count()
+
+    for _ in range(20):
+        execute()
 
     after = process_handle_count()
 
