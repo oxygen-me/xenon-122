@@ -1,5 +1,7 @@
 """Root xenon-122 application window."""
 
+from pathlib import Path
+
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QMouseEvent, QShowEvent
 from PySide6.QtWidgets import (
@@ -11,6 +13,8 @@ from PySide6.QtWidgets import (
 
 from xenon.core.errors import XenonError
 from xenon.core.torrent import TorrentRequest
+from xenon.gui.pages.library import LibraryPage
+from xenon.services.library import LibraryService
 from xenon.gui.pages.torrent import TorrentPage
 from xenon.services.torrent import TorrentService
 from xenon.core.events import EventBus
@@ -65,6 +69,7 @@ class Shell(QMainWindow):
             download_service: DownloadService,
             torrent_service: TorrentService | None = None,
             *, allow_magnets: bool = False,
+            library_service: LibraryService | None = None,
     ) -> None:
         super().__init__()
 
@@ -89,6 +94,8 @@ class Shell(QMainWindow):
         self._extraction_service = extraction_service
         self._download_service = download_service
         self._closing = False
+        self._library_service = library_service
+        self._library_page = None
         self._torrent_service = torrent_service
         self._allow_magnets = allow_magnets
         self._torrent_page = None
@@ -260,7 +267,36 @@ class Shell(QMainWindow):
             self._refresh_torrents()
             self._torrent_timer.start()
 
+        if self._library_service is not None:
+            self._library_page = LibraryPage(self._library_service, self._event_bus, self._task_manager)
+            self._library_page.inspect_requested.connect(self._inspect_library_file)
+            self._library_page.convert_requested.connect(self._convert_library_file)
+            self.register_page(PageId.LIBRARY, self._library_page)
+
         self.navigate(PageId.HOME)
+
+    def _inspect_library_file(self, path: Path) -> None:
+        if self._closing or self._library_page is None:
+            return
+        if self._inspect_page.is_inspecting:
+            self._library_page.set_operation_error("Inspection is already active.")
+            return
+        self._inspect_page.select_file(path)
+        self.navigate(PageId.INSPECT)
+        self._inspect_page.start_inspection()
+
+    def _convert_library_file(self, path: Path) -> None:
+        if self._closing or self._library_page is None:
+            return
+        if self._convert_page.is_busy or self._convert_page.is_inspecting:
+            self._library_page.set_operation_error("Conversion or source inspection is already active.")
+            return
+        try:
+            self._convert_page.select_file(path)
+        except (OSError, XenonError) as error:
+            self._library_page.set_operation_error(str(error))
+            return
+        self.navigate(PageId.CONVERT)
 
     def _refresh_torrents(self) -> None:
         if self._torrent_page is not None:
@@ -334,7 +370,9 @@ class Shell(QMainWindow):
 
         self._workspace.navigate(page_id)
 
-        if page_id == PageId.CONVERT:
+        if page_id == PageId.LIBRARY and self._library_page is not None:
+            self._library_page.reload()
+        elif page_id == PageId.CONVERT:
             self._ffmpeg_capability_service.check()
         elif page_id == PageId.DOWNLOAD:
             self._ytdlp_availability_service.check()
@@ -508,6 +546,8 @@ class Shell(QMainWindow):
 
         self._shutdown_timer.stop()
 
+        if self._library_page is not None:
+            self._library_page.dispose()
         self._inspect_page.dispose()
         self._convert_page.dispose()
         self._download_page.dispose()

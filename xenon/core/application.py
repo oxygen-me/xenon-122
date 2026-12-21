@@ -6,6 +6,8 @@ from platformdirs import user_data_dir
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QApplication
 
+from xenon.core.library_persistence import LibraryStore
+from xenon.services.library import LibraryService
 from xenon.engines.torrent import TorrentEngine
 from xenon.core.torrent_persistence import TorrentStore
 from xenon.core.torrent_lifecycle import TorrentPersistenceService
@@ -87,6 +89,11 @@ class XenonApplication:
             task_manager=self.task_manager,
         )
 
+        self._library_service = LibraryService(
+            LibraryStore(self.data_directory / "library.sqlite3"),
+            self.media_probe_service, self.task_manager,
+        )
+
         self._ffmpeg_engine = FFmpegEngine(
             self.ffmpeg_locator
         )
@@ -140,6 +147,7 @@ class XenonApplication:
             download_service=self._download_service,
             torrent_service=self._torrent_service,
             allow_magnets=True,
+            library_service=self._library_service,
             ytdlp_availability_service=(
                 self._ytdlp_availability_service
             ),

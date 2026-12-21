@@ -904,3 +904,23 @@ def test_torrent_selection_dispatch(shell_context):
     shell._torrent_page.selection_requested.emit("id", (0,))
     shell._torrent_service.select_files.assert_called_once_with("id", (0,))
     shell._torrent_service.action.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["inspect", "convert"])
+def test_library_dispatch(shell_context, tmp_path, monkeypatch, action):
+    shell, *_ = shell_context
+    path = tmp_path / "media.mp4"
+    path.touch()
+    library = Mock()
+    monkeypatch.setattr(shell, "_library_page", library)
+    target = shell._inspect_page if action == "inspect" else shell._convert_page
+    select = Mock()
+    monkeypatch.setattr(target, "select_file", select)
+    start = Mock()
+    if action == "inspect":
+        monkeypatch.setattr(target, "start_inspection", start)
+    getattr(shell, f"_{action}_library_file")(path)
+    select.assert_called_once_with(path)
+    assert shell._sidebar.current_page == (PageId.INSPECT if action == "inspect" else PageId.CONVERT)
+    if action == "inspect":
+        start.assert_called_once_with()
