@@ -87,3 +87,19 @@ class YtDlpParseError(YtDlpExtractionError):
 
 class YtDlpVerificationError(YtDlpExecutionError):
     """The downloaded media failed output verification."""
+
+
+class TorrentError(OperationError):
+    """Base exception for torrent operations."""
+
+
+class TorrentSessionError(TorrentError):
+    """The native torrent session could not operate."""
+
+
+class TorrentMetadataError(TorrentError):
+    """Torrent metadata could not be loaded."""
+
+
+class TorrentTransferError(TorrentError):
+    """A torrent transfer operation failed."""

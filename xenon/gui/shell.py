@@ -9,6 +9,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from xenon.core.errors import XenonError
+from xenon.core.torrent import TorrentRequest
+from xenon.gui.pages.torrent import TorrentPage
+from xenon.services.torrent import TorrentService
 from xenon.core.events import EventBus
 from xenon.core.tasks import TaskManager
 from xenon.gui.components.sidebar import Sidebar
@@ -59,6 +63,8 @@ class Shell(QMainWindow):
             ytdlp_availability_service: YtDlpAvailabilityService,
             extraction_service: RemoteExtractionService,
             download_service: DownloadService,
+            torrent_service: TorrentService | None = None,
+            *, allow_magnets: bool = False,
     ) -> None:
         super().__init__()
 
@@ -83,6 +89,12 @@ class Shell(QMainWindow):
         self._extraction_service = extraction_service
         self._download_service = download_service
         self._closing = False
+        self._torrent_service = torrent_service
+        self._allow_magnets = allow_magnets
+        self._torrent_page = None
+        self._torrent_timer = QTimer(self)
+        self._torrent_timer.setInterval(500)
+        self._torrent_timer.timeout.connect(self._poll_torrents)
 
         self._shutdown_timer = QTimer(self)
         self._shutdown_timer.setInterval(100)
@@ -239,7 +251,64 @@ class Shell(QMainWindow):
             self._tasks_page,
         )
 
+        if self._torrent_service is not None:
+            self._torrent_page = TorrentPage(inspect=self._torrent_service.inspect, allow_magnets=self._allow_magnets)
+            self._torrent_page.registration_requested.connect(self._register_torrent)
+            self._torrent_page.action_requested.connect(self._torrent_action)
+            self._torrent_page.selection_requested.connect(self._select_torrent_files)
+            self.register_page(PageId.TORRENT, self._torrent_page)
+            self._refresh_torrents()
+            self._torrent_timer.start()
+
         self.navigate(PageId.HOME)
+
+    def _refresh_torrents(self) -> None:
+        if self._torrent_page is not None:
+            self._torrent_page.set_pending_actions(self._torrent_service.pending_ids())
+            self._torrent_page.set_transfers(self._torrent_service.snapshots())
+
+    def _poll_torrents(self) -> None:
+        if self._closing or self._torrent_page is None:
+            return
+        try:
+            self._torrent_service.poll()
+        except XenonError as error:
+            self._torrent_page.set_operation_error(str(error))
+        finally:
+            self._refresh_torrents()
+
+    def _register_torrent(self, request: TorrentRequest) -> None:
+        if self._closing or self._torrent_page is None:
+            return
+        self._torrent_page.set_operation_error("")
+        try:
+            self._torrent_service.register(request)
+        except XenonError as error:
+            self._torrent_page.set_operation_error(str(error))
+        finally:
+            self._refresh_torrents()
+
+    def _select_torrent_files(self, transfer_id: str, indices: tuple[int, ...]) -> None:
+        if self._closing or self._torrent_page is None:
+            return
+        self._torrent_page.set_operation_error("")
+        try:
+            self._torrent_service.select_files(transfer_id, indices)
+        except XenonError as error:
+            self._torrent_page.set_operation_error(str(error))
+        finally:
+            self._refresh_torrents()
+
+    def _torrent_action(self, action: str, transfer_id: str) -> None:
+        if self._closing or self._torrent_page is None:
+            return
+        self._torrent_page.set_operation_error("")
+        try:
+            self._torrent_service.action(action, transfer_id)
+        except XenonError as error:
+            self._torrent_page.set_operation_error(str(error))
+        finally:
+            self._refresh_torrents()
 
     def register_page(
         self,
@@ -378,6 +447,7 @@ class Shell(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._closing:
             self._closing = True
+            self._torrent_timer.stop()
 
             self._sidebar.setEnabled(False)
             self._workspace.setEnabled(False)
@@ -422,6 +492,19 @@ class Shell(QMainWindow):
                 self._shutdown_timer.start()
 
             return
+
+        if self._torrent_service is not None:
+            try:
+                if self._torrent_service.close() is False:
+                    event.ignore()
+                    self._shutdown_timer.start()
+                    return
+            except XenonError as error:
+                self._status_bar.set_message(str(error))
+                event.ignore()
+                self._shutdown_timer.start()
+                return
+            self._torrent_page.dispose()
 
         self._shutdown_timer.stop()
 

@@ -9,6 +9,7 @@ from PySide6.QtGui import QCloseEvent
 from xenon.core.capability_availability import (
     FFmpegCapabilityAvailability,
 )
+from xenon.services.torrent import TorrentService
 from xenon.core.events import EventBus
 from xenon.core.tasks import Task, TaskManager
 from xenon.core.tool_availability import FFmpegAvailability
@@ -76,6 +77,10 @@ def shell_context(qt_app):
 
     ytdlp_availability_service.shutdown.return_value = True
 
+    torrent_service = Mock(spec=TorrentService)
+    torrent_service.snapshots.return_value = ()
+    torrent_service.pending_ids.return_value = frozenset()
+
     shell = Shell(
         event_bus=event_bus,
         task_manager=manager,
@@ -86,6 +91,7 @@ def shell_context(qt_app):
         ytdlp_availability_service=ytdlp_availability_service,
         extraction_service=Mock(spec=RemoteExtractionService),
         download_service=Mock(spec=DownloadService),
+        torrent_service=torrent_service,
     )
 
     yield (
@@ -848,3 +854,53 @@ def test_download_disposed_on_shutdown(shell_context):
     shell.closeEvent(QCloseEvent())
     assert shell._download_page._disposed
     assert all(not sub.active for sub in shell._download_page._dependency_subscriptions)
+
+
+
+def test_torrent_page_registered(shell_context):
+    shell, *_ = shell_context
+    assert shell._workspace.has_page(PageId.TORRENT)
+    assert shell._torrent_timer.isActive()
+
+
+def test_torrent_registration_dispatch(shell_context):
+    shell, *_ = shell_context
+    request = object()
+    shell._torrent_page.registration_requested.emit(request)
+    shell._torrent_service.register.assert_called_once_with(request)
+    shell._torrent_service.action.assert_not_called()
+
+
+def test_torrent_action_dispatch(shell_context):
+    shell, *_ = shell_context
+    shell._torrent_page.action_requested.emit("start", "id")
+    shell._torrent_service.action.assert_called_once_with("start", "id")
+
+
+def test_torrent_poll(shell_context):
+    shell, *_ = shell_context
+    shell._poll_torrents()
+    shell._torrent_service.poll.assert_called_once_with()
+
+
+def test_torrent_registration_error(shell_context):
+    from xenon.core.errors import ValidationError
+    shell, *_ = shell_context
+    shell._torrent_service.register.side_effect = ValidationError("invalid torrent")
+    shell._register_torrent(object())
+    assert shell._torrent_page._operation_error.text() == "invalid torrent"
+
+
+def test_torrent_shutdown(shell_context):
+    shell, *_ = shell_context
+    shell.closeEvent(QCloseEvent())
+    assert not shell._torrent_timer.isActive()
+    shell._torrent_service.close.assert_called_once_with()
+    assert shell._torrent_page._disposed
+
+
+def test_torrent_selection_dispatch(shell_context):
+    shell, *_ = shell_context
+    shell._torrent_page.selection_requested.emit("id", (0,))
+    shell._torrent_service.select_files.assert_called_once_with("id", (0,))
+    shell._torrent_service.action.assert_not_called()

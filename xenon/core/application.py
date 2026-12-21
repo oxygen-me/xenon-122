@@ -6,6 +6,10 @@ from platformdirs import user_data_dir
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QApplication
 
+from xenon.engines.torrent import TorrentEngine
+from xenon.core.torrent_persistence import TorrentStore
+from xenon.core.torrent_lifecycle import TorrentPersistenceService
+from xenon.services.torrent import TorrentService
 from xenon.services.download import DownloadService
 from xenon.services.remote_extraction import RemoteExtractionService
 from xenon.engines.download import DownloadEngine
@@ -113,6 +117,11 @@ class XenonApplication:
             self.task_manager,
         )
 
+        engine = TorrentEngine(experimental_magnets=True, peer_discovery=True)
+        persistence = TorrentPersistenceService(
+            engine, TorrentStore(self.data_directory / "torrents.json")
+        )
+        self._torrent_service = TorrentService(engine, persistence)
         self.shell: Shell | None = None
 
     def run(self) -> int:
@@ -129,6 +138,8 @@ class XenonApplication:
             conversion_service=self._conversion_service,
             extraction_service=self._remote_extraction_service,
             download_service=self._download_service,
+            torrent_service=self._torrent_service,
+            allow_magnets=True,
             ytdlp_availability_service=(
                 self._ytdlp_availability_service
             ),

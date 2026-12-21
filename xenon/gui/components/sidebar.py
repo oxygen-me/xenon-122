@@ -91,6 +91,7 @@ class Sidebar(QWidget):
         for page_id in (
             PageId.HOME,
             PageId.DOWNLOAD,
+            PageId.TORRENT,
             PageId.CONVERT,
             PageId.INSPECT,
             PageId.LIBRARY,

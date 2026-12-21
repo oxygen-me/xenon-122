@@ -11,3 +11,4 @@ class PageId(StrEnum):
     LIBRARY = "library"
     TASKS = "tasks"
     SETTINGS = "settings"
+    TORRENT = "torrent"
