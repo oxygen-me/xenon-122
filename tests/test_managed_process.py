@@ -320,3 +320,57 @@ def test_native_structure_layout():
         assert ctypes.sizeof(
             managed_process._ProcessInformation
         ) == 24
+
+
+def test_close_retries_only_failed_resources(process, kernel32):
+    process._job = Mock()
+    process._process_handle = 100
+    process.stdout = Mock()
+    process.stderr = Mock()
+    original = OSError("stdout closure failed")
+    process.stdout.close.side_effect = [original, None]
+
+    with pytest.raises(OSError) as raised:
+        process.close()
+
+    assert raised.value is original
+    assert not process.closed
+    assert process._process_handle is None
+    process.stderr.close.assert_called_once_with()
+    process.close()
+    assert process.closed
+    process._job.close.assert_called_once_with()
+    process.stderr.close.assert_called_once_with()
+    kernel32.CloseHandle.assert_called_once_with(100)
+
+
+def test_termination_failure_attempts_job_close(process):
+    process._job = Mock()
+    process._job.closed = False
+    original = OSError("Termination failed")
+    process._job.terminate.side_effect = original
+    with pytest.raises(OSError) as raised:
+        process.terminate_tree()
+    assert raised.value is original
+    process._job.close.assert_called_once_with()
+
+
+def test_close_wait_is_bounded(process, kernel32):
+    process._process_handle = 100
+    kernel32.WaitForSingleObject.return_value = 258
+    with pytest.raises(subprocess.TimeoutExpired):
+        process.close()
+    kernel32.WaitForSingleObject.assert_called_once_with(100, 3000)
+    assert not process.closed
+    assert process._process_handle == 100
+    kernel32.CloseHandle.assert_not_called()
+
+
+def test_context_preserves_execution_failure(process):
+    process._job = Mock()
+    process._job.close.side_effect = OSError("Close failed")
+    original = ValueError("Execution failed")
+    with pytest.raises(ValueError) as raised:
+        with process:
+            raise original
+    assert raised.value is original

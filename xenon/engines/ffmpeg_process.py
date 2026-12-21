@@ -15,7 +15,7 @@ from xenon.engines.ffmpeg_progress import (
     FFmpegProgressParser,
 )
 from xenon.tools.managed_process import ManagedProcess
-from xenon.tools.process_cleanup import cleanup_process
+from xenon.tools.process_cleanup import cleanup_process, join_reader, read_owned_stream
 
 
 class FFmpegProcessRunner:
@@ -60,20 +60,24 @@ class FFmpegProcessRunner:
             assert process.stderr is not None
 
             stdout_reader = Thread(
-                target=self._read_stdout,
+                target=read_owned_stream,
                 args=(
+                    self._read_stdout,
                     process.stdout,
                     progress_queue,
                 ),
+                daemon=True,
                 name="ffmpeg-stdout",
             )
 
             stderr_reader = Thread(
-                target=self._read_stderr,
+                target=read_owned_stream,
                 args=(
+                    self._read_stderr,
                     process.stderr,
                     errors,
                 ),
+                daemon=True,
                 name="ffmpeg-stderr",
             )
 
@@ -104,12 +108,12 @@ class FFmpegProcessRunner:
                     on_progress,
                 )
 
-            return_code = process.wait()
+            return_code = process.wait(timeout=3.0)
 
             process.terminate_tree()
 
             for reader in readers:
-                reader.join()
+                join_reader(reader)
 
             while True:
                 self._check_cancellation(is_cancelled)

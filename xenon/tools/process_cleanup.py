@@ -5,10 +5,23 @@ import logging
 from collections.abc import Sequence
 from threading import Thread
 
-from xenon.tools.managed_process import ManagedProcess
+from xenon.tools.managed_process import CLEANUP_TIMEOUT, ManagedProcess
 
 
 logger = logging.getLogger(__name__)
+
+
+def read_owned_stream(target, stream, *args, **kwargs) -> None:
+    try:
+        target(stream, *args, **kwargs)
+    finally:
+        stream.close()
+
+
+def join_reader(reader: Thread) -> None:
+    reader.join(timeout=CLEANUP_TIMEOUT)
+    if reader.is_alive():
+        raise OSError("Managed process reader did not stop.")
 
 
 def cleanup_process(
@@ -21,15 +34,17 @@ def cleanup_process(
 
     failures: list[BaseException] = []
 
+    unsafe_streams = False
     try:
         process.terminate_tree()
-        process.wait()
+        process.wait(timeout=CLEANUP_TIMEOUT)
 
         for reader in readers:
             try:
-                reader.join()
+                join_reader(reader)
 
             except BaseException as error:
+                unsafe_streams = True
                 failures.append(error)
 
                 logger.exception(
@@ -37,6 +52,7 @@ def cleanup_process(
                 )
 
     except BaseException as error:
+        unsafe_streams = bool(readers)
         failures.append(error)
 
         logger.exception(
@@ -45,7 +61,10 @@ def cleanup_process(
 
     finally:
         try:
-            process.close()
+            if unsafe_streams:
+                process.close(skip_streams=True)
+            else:
+                process.close()
 
         except BaseException as error:
             failures.append(error)

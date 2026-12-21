@@ -1,5 +1,6 @@
 """Managed Windows subprocess execution."""
 
+import logging
 import ctypes
 import msvcrt
 import os
@@ -27,6 +28,8 @@ _INFINITE = 0xFFFFFFFF
 _RESUME_FAILED = 0xFFFFFFFF
 
 _CREATION_LOCK = Lock()
+CLEANUP_TIMEOUT = 3.0
+logger = logging.getLogger(__name__)
 
 
 class _StartupInfo(ctypes.Structure):
@@ -209,6 +212,8 @@ class ManagedProcess:
         self.stderr: TextIO | None = None
 
         self._closed = False
+        self._job_released = False
+        self._released_streams: set[str] = set()
 
         self._start()
 
@@ -218,6 +223,7 @@ class ManagedProcess:
         information = _ProcessInformation()
 
         assigned = False
+        startup_failed = True
 
         try:
             self._job = WindowsJob()
@@ -305,49 +311,49 @@ class ManagedProcess:
             if result == _RESUME_FAILED:
                 _raise_windows_error()
 
-        except BaseException:
-            try:
-                if information.hProcess:
-                    if assigned:
-                        self._job.terminate()
+            startup_failed = False
 
-                    else:
+        except BaseException:
+            # Adopt the handle even if creation succeeded before a later
+            # startup step raised. An unassigned process is still suspended.
+            if information.hProcess:
+                self._process_handle = information.hProcess
+                self._pid = information.dwProcessId
+                if not assigned:
+                    try:
                         if not _kernel32.TerminateProcess(
-                            information.hProcess,
-                            1,
+                            information.hProcess, 1
                         ):
                             _raise_windows_error()
-
-                    _kernel32.WaitForSingleObject(
-                        information.hProcess,
-                        _INFINITE,
-                    )
-
-            finally:
-                try:
-                    self.close()
-
-                finally:
-                    if (
-                        information.hProcess
-                        and self._pid is None
-                    ):
-                        _close_handle(
-                            information.hProcess
-                        )
-
+                    except BaseException:
+                        logger.exception("Unable to terminate suspended process.")
+            try:
+                self.close()
+            except BaseException:
+                logger.exception("Unable to roll back managed process.")
             raise
 
         finally:
-            try:
-                if information.hThread:
-                    _close_handle(
-                        information.hThread
-                    )
-
-            finally:
-                for descriptor in descriptors:
+            failures = []
+            for release in ([lambda: _close_handle(information.hThread)]
+                            if information.hThread else []):
+                try:
+                    release()
+                except BaseException as error:
+                    failures.append(error)
+                    logger.exception("Unable to close startup thread handle.")
+            for descriptor in descriptors:
+                try:
                     os.close(descriptor)
+                except BaseException as error:
+                    failures.append(error)
+                    logger.exception("Unable to close startup descriptor.")
+            if failures and not startup_failed:
+                try:
+                    self.close()
+                except BaseException:
+                    logger.exception("Unable to roll back managed process.")
+                raise failures[0]
 
     def _create_process(
         self,
@@ -508,7 +514,7 @@ class ManagedProcess:
                 0xFFFFFFFE,
                 max(
                     0,
-                    math.ceil(timeout * 1000),
+                    math.ceil(min(timeout, 0xFFFFFFFE / 1000) * 1000),
                 ),
             )
 
@@ -544,33 +550,55 @@ class ManagedProcess:
         if self._job is None or self._job.closed:
             return
 
-        self._job.terminate()
+        try:
+            self._job.terminate()
+        except BaseException:
+            try:
+                self._job.close()
+                self._job_released = True
+            except BaseException:
+                logger.exception("Unable to close job after termination failure.")
+            raise
 
-    def close(self) -> None:
-        """Terminate remaining processes and release resources."""
-
+    def close(self, *, skip_streams: bool = False) -> None:
+        """Release independent resources, retaining failed ownership."""
         if self._closed:
             return
 
-        if self._job is not None:
-            self._job.close()
+        failures: list[BaseException] = []
+
+        def attempt(action):
+            try:
+                action()
+                return True
+            except BaseException as error:
+                failures.append(error)
+                logger.exception("Unable to release managed process resource.")
+                return False
+
+        if self._job is not None and not self._job_released:
+            self._job_released = attempt(self._job.close)
 
         if self._process_handle is not None:
-            self.wait()
+            if attempt(lambda: self.wait(timeout=CLEANUP_TIMEOUT)):
+                if attempt(lambda: _close_handle(self._process_handle)):
+                    self._process_handle = None
 
-            _close_handle(
-                self._process_handle
-            )
+        if not skip_streams:
+            for name in ("stdout", "stderr"):
+                stream = getattr(self, name)
+                if stream is not None and name not in self._released_streams:
+                    if stream.closed is True or attempt(stream.close):
+                        self._released_streams.add(name)
 
-            self._process_handle = None
-
-        if self.stdout is not None:
-            self.stdout.close()
-
-        if self.stderr is not None:
-            self.stderr.close()
-
-        self._closed = True
+        self._closed = (
+            (self._job is None or self._job_released)
+            and self._process_handle is None
+            and all(getattr(self, name) is None or name in self._released_streams
+                    for name in ("stdout", "stderr"))
+        )
+        if failures:
+            raise failures[0]
 
     def __enter__(self) -> Self:
         if self._closed:
@@ -586,4 +614,9 @@ class ManagedProcess:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self.close()
+        try:
+            self.close()
+        except BaseException:
+            if exc_type is None:
+                raise
+            logger.exception("Unable to close process while handling an exception.")

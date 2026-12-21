@@ -11,7 +11,7 @@ from typing import TextIO
 
 from xenon.core.errors import OperationCancelledError
 from xenon.tools.managed_process import ManagedProcess
-from xenon.tools.process_cleanup import cleanup_process
+from xenon.tools.process_cleanup import cleanup_process, join_reader, read_owned_stream
 
 
 POLL_INTERVAL = 0.1
@@ -56,22 +56,26 @@ def run_managed(
         assert process.stderr is not None
 
         stdout_reader = Thread(
-            target=_read_stream,
+            target=read_owned_stream,
             args=(
+                _read_stream,
                 process.stdout,
                 stdout,
                 reader_errors,
             ),
+            daemon=True,
             name="managed-capture-stdout",
         )
 
         stderr_reader = Thread(
-            target=_read_stream,
+            target=read_owned_stream,
             args=(
+                _read_stream,
                 process.stderr,
                 stderr,
                 reader_errors,
             ),
+            daemon=True,
             name="managed-capture-stderr",
         )
 
@@ -118,7 +122,7 @@ def run_managed(
         process.terminate_tree()
 
         for reader in readers:
-            reader.join()
+            join_reader(reader)
 
         _check_cancellation(is_cancelled)
         _check_reader_errors(reader_errors)

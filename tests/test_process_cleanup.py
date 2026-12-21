@@ -20,6 +20,9 @@ def resources():
         parent.second_reader,
     ]
 
+    for reader in readers:
+        reader.is_alive.return_value = False
+
     return parent, process, readers
 
 
@@ -40,7 +43,9 @@ def test_cleanup_order(resources):
         "process.terminate_tree",
         "process.wait",
         "first_reader.join",
+        "first_reader.is_alive",
         "second_reader.join",
+        "second_reader.is_alive",
         "process.close",
     ]
 
@@ -87,7 +92,7 @@ def test_cleanup_failure(resources, method):
             readers,
         )
 
-    process.close.assert_called_once_with()
+    process.close.assert_called_once_with(skip_streams=True)
 
 
 @pytest.mark.parametrize(
@@ -136,7 +141,7 @@ def test_reader_join_failure(resources):
             readers,
         )
 
-    process.close.assert_called_once_with()
+    process.close.assert_called_once_with(skip_streams=True)
 
 
 def test_close_failure(resources):
@@ -198,7 +203,7 @@ def test_first_cleanup_failure_preserved(resources):
 
     assert raised.value is original
 
-    process.close.assert_called_once_with()
+    process.close.assert_called_once_with(skip_streams=True)
 
 
 def test_wait_failure_preserved_when_close_fails(
@@ -240,10 +245,10 @@ def test_remaining_readers_joined_after_failure(
 
     assert raised.value is original
 
-    readers[0].join.assert_called_once_with()
-    readers[1].join.assert_called_once_with()
+    readers[0].join.assert_called_once_with(timeout=3.0)
+    readers[1].join.assert_called_once_with(timeout=3.0)
 
-    process.close.assert_called_once_with()
+    process.close.assert_called_once_with(skip_streams=True)
 
 
 def test_multiple_reader_failures_preserve_first(
@@ -267,9 +272,9 @@ def test_multiple_reader_failures_preserve_first(
 
     assert raised.value is original
 
-    readers[1].join.assert_called_once_with()
+    readers[1].join.assert_called_once_with(timeout=3.0)
 
-    process.close.assert_called_once_with()
+    process.close.assert_called_once_with(skip_streams=True)
 
 
 def test_reader_failure_preserved_when_close_fails(
@@ -347,7 +352,7 @@ def test_readers_not_joined_after_process_failure(
     for reader in readers:
         reader.join.assert_not_called()
 
-    process.close.assert_called_once_with()
+    process.close.assert_called_once_with(skip_streams=True)
 
 
 def test_active_exception_preserved(resources):
@@ -396,4 +401,20 @@ def test_cleanup_preserves_base_exception(resources):
 
     assert raised.value is original
 
-    process.close.assert_called_once_with()
+    process.close.assert_called_once_with(skip_streams=True)
+
+
+def test_stuck_reader_skips_stream_closure(resources):
+    _, process, readers = resources
+    readers[0].is_alive.return_value = True
+    with pytest.raises(OSError, match="reader did not stop"):
+        cleanup_process(process, readers)
+    readers[0].join.assert_called_once_with(timeout=3.0)
+    readers[1].join.assert_called_once_with(timeout=3.0)
+    process.close.assert_called_once_with(skip_streams=True)
+
+
+def test_cleanup_wait_is_bounded(resources):
+    _, process, readers = resources
+    cleanup_process(process, readers)
+    process.wait.assert_called_once_with(timeout=3.0)

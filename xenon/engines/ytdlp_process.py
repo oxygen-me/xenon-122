@@ -1,7 +1,7 @@
 """Execution and monitoring of yt-dlp subprocesses."""
 
 from xenon.tools.managed_process import ManagedProcess
-from xenon.tools.process_cleanup import cleanup_process
+from xenon.tools.process_cleanup import cleanup_process, join_reader, read_owned_stream
 
 from collections import deque
 from collections.abc import Callable
@@ -72,8 +72,9 @@ class YtDlpProcessRunner:
             assert process.stderr is not None
 
             stdout_reader = Thread(
-                target=self._read_stream,
+                target=read_owned_stream,
                 args=(
+                    self._read_stream,
                     process.stdout,
                     progress_queue,
                     reader_errors,
@@ -81,12 +82,14 @@ class YtDlpProcessRunner:
                     output_lock,
                 ),
                 kwargs={"capture_errors": False},
+                daemon=True,
                 name="ytdlp-stdout",
             )
 
             stderr_reader = Thread(
-                target=self._read_stream,
+                target=read_owned_stream,
                 args=(
+                    self._read_stream,
                     process.stderr,
                     progress_queue,
                     reader_errors,
@@ -94,6 +97,7 @@ class YtDlpProcessRunner:
                     output_lock,
                 ),
                 kwargs={"capture_errors": True},
+                daemon=True,
                 name="ytdlp-stderr",
             )
 
@@ -128,12 +132,12 @@ class YtDlpProcessRunner:
                     on_progress,
                 )
 
-            return_code = process.wait()
+            return_code = process.wait(timeout=3.0)
 
             process.terminate_tree()
 
             for reader in readers:
-                reader.join()
+                join_reader(reader)
 
             self._check_cancellation(is_cancelled)
 
