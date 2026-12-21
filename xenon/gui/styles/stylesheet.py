@@ -575,15 +575,23 @@ def create_stylesheet() -> str:
             background-color: {Colors.BACKGROUND};
         }}
         
-        QWidget#conversionSection {{
+        /* Conversion and download workspaces */
+
+        QWidget#conversionSection,
+        QWidget#downloadSection {{
             background-color: {Colors.SURFACE};
             border: 1px solid {Colors.BORDER};
             border-radius: {Radius.PANEL}px;
         }}
 
-        QScrollArea#convertScrollArea {{
+        QScrollArea#convertScrollArea,
+        QScrollArea#downloadScrollArea {{
             border: none;
             background-color: transparent;
+        }}
+
+        QLabel#downloadExtractionStatus[error="true"] {{
+            color: {Colors.ERROR};
         }}
     """
 
