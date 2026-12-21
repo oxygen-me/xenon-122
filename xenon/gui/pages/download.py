@@ -1,9 +1,14 @@
 """Remote media download workspace."""
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal, QSignalBlocker, QStandardPaths, QProcess, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QComboBox,
+    QCheckBox,
+    QFileDialog,
     QLabel,
     QLineEdit,
     QProgressBar,
@@ -20,22 +25,32 @@ from PySide6.QtWidgets import (
 )
 
 from xenon.core.conversion_compatibility import CONTAINER_COMPATIBILITY
-from xenon.core.download import DownloadMode
+from xenon.core.download import DownloadMode, DownloadRequest, DownloadResult
+from xenon.core.download_execution_validation import (
+    resolve_download_destination,
+    validate_download_destination,
+)
+from xenon.core.local_paths import validate_local_path
 from xenon.core.download_selection import (
     DownloadSelection,
     resolve_download_selection,
 )
 from xenon.core.download_validation import (
     validate_download_url,
+    validate_download_request,
 )
-from xenon.core.errors import ValidationError
+from xenon.core.errors import FileOperationError, ValidationError
 from xenon.core.events import EventBus
 from xenon.core.remote_media import (
     RemoteFormat,
     RemoteFormatType,
     RemoteMediaInfo,
 )
-from xenon.core.tasks import TaskManager
+from xenon.core.tasks import Task, TaskManager, TaskStatus
+from xenon.core.event_types import (
+    TaskFinished, TaskProgressChanged, TaskStateChanged,
+)
+from xenon.services.download import DownloadService
 from xenon.gui.remote_extraction import (
     RemoteExtractionController,
 )
@@ -56,11 +71,17 @@ class DownloadPage(QWidget):
         event_bus: EventBus,
         task_manager: TaskManager,
         extraction_service: RemoteExtractionService,
+        download_service: DownloadService,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
 
         self._disposed = False
+        self._task_manager = task_manager
+        self._download_service = download_service
+        self._active_download: Task | None = None
+        self._submitting_download = False
+        self._download_result: DownloadResult | None = None
         self._selection: DownloadSelection | None = None
 
         self._extraction = RemoteExtractionController(
@@ -76,6 +97,11 @@ class DownloadPage(QWidget):
 
         self._build_ui()
         self._connect_signals()
+        self._download_subscriptions = (
+            event_bus.subscribe(TaskProgressChanged, self._on_download_event),
+            event_bus.subscribe(TaskStateChanged, self._on_download_event),
+            event_bus.subscribe(TaskFinished, self._on_download_event),
+        )
         self._refresh_extraction_state()
 
     @property
@@ -158,6 +184,16 @@ class DownloadPage(QWidget):
         layout.addWidget(self._selection_section)
         self._selection_section.hide()
 
+        self._destination_section = self._build_destination_section()
+        layout.addWidget(self._destination_section)
+        self._destination_section.hide()
+
+        self._execution_section = self._build_execution_section()
+        layout.addWidget(self._execution_section)
+        self._execution_section.hide()
+        self._result_section = self._build_result_section()
+        layout.addWidget(self._result_section)
+        self._refresh_result_presentation()
         layout.addStretch()
 
         self._scroll_area.setWidget(content)
@@ -302,7 +338,7 @@ class DownloadPage(QWidget):
     def set_url(self, url: str) -> None:
         """Set the source URL without starting extraction."""
 
-        if self._disposed:
+        if self._disposed or self.is_downloading:
             return
 
         self._url_field.setText(url)
@@ -311,6 +347,7 @@ class DownloadPage(QWidget):
         if self._disposed:
             return
 
+        self._clear_download_feedback()
         self._extraction.clear()
 
         self.url_changed.emit(url)
@@ -327,7 +364,7 @@ class DownloadPage(QWidget):
     def start_extraction(self) -> None:
         """Extract information for the current source URL."""
 
-        if self._disposed or self.is_extracting:
+        if self._disposed or self.is_extracting or self.is_downloading:
             return
 
         error = self._url_error()
@@ -340,6 +377,7 @@ class DownloadPage(QWidget):
 
             return
 
+        self._clear_download_feedback()
         self._extraction.start(self.url)
 
     def cancel_extraction(self) -> None:
@@ -409,14 +447,16 @@ class DownloadPage(QWidget):
 
     def _update_controls(self) -> None:
         busy = self.is_extracting
+        downloading = self.is_downloading
 
         self._url_field.setEnabled(
-            not self._disposed
+            not self._disposed and not downloading
         )
 
         self._extract_button.setEnabled(
             not self._disposed
             and not busy
+            and not downloading
             and self._url_error() is None
         )
 
@@ -429,6 +469,9 @@ class DownloadPage(QWidget):
         self._extraction_progress.setVisible(
             not self._disposed and busy
         )
+        self._selection_section.setEnabled(not self._disposed and not downloading)
+        self._destination_section.setEnabled(not self._disposed and not downloading)
+        self._refresh_execution_controls()
 
     def _set_extraction_status(
         self,
@@ -457,6 +500,12 @@ class DownloadPage(QWidget):
             return
 
         self._disposed = True
+        self.cancel_download()
+        self._active_download = None
+        self._download_result = None
+        self._refresh_result_presentation()
+        for subscription in self._download_subscriptions:
+            subscription.cancel()
 
         self._extraction.changed.disconnect(
             self._refresh_extraction_state
@@ -867,8 +916,10 @@ class DownloadPage(QWidget):
 
             self._media_section.hide()
             self._formats_section.hide()
+            self._reset_destination(None)
             self._reset_selection()
             self._selection_section.hide()
+            self._destination_section.hide()
 
             return
 
@@ -877,8 +928,10 @@ class DownloadPage(QWidget):
 
         self._media_section.show()
         self._formats_section.show()
+        self._reset_destination(media)
         self._reset_selection()
         self._selection_section.show()
+        self._destination_section.show()
 
     @property
     def selection(self) -> DownloadSelection | None:
@@ -978,6 +1031,10 @@ class DownloadPage(QWidget):
         self._refresh_selection()
 
     def _refresh_selection(self) -> None:
+        self._resolve_selection()
+        self._refresh_destination()
+
+    def _resolve_selection(self) -> None:
         self._selection = None
         self._selection_summary.clear()
         media = self._media_info
@@ -1010,3 +1067,392 @@ class DownloadPage(QWidget):
         self._selection_summary.setText(
             f"formats: {', '.join(selection.format_ids)} · size: {size_text} · {processing}"
         )
+
+
+    @staticmethod
+    def _validate_filename(filename: str) -> None:
+        if not filename or filename in {".", ".."}:
+            raise ValidationError("A filename is required.")
+        if any(character in filename for character in "/\\"):
+            raise ValidationError("Enter a filename, not a path.")
+        validate_local_path(Path(filename))
+
+    @classmethod
+    def _suggest_filename(cls, title: str) -> str:
+        filename = "".join(
+            "_" if character in '<>:"/\\|?*' or ord(character) < 32
+            else character
+            for character in title
+        ).strip().rstrip(" .")
+        # Leave room for the extension, including UTF-16 surrogate pairs.
+        filename = filename.encode("utf-16-le", errors="replace")[:400].decode(
+            "utf-16-le", errors="ignore"
+        ).rstrip(" .")
+        try:
+            cls._validate_filename(filename)
+        except ValidationError:
+            filename = "media"
+        return filename
+
+    def _build_destination_section(self) -> QWidget:
+        section, layout = self._create_section("output destination")
+        form = QFormLayout()
+        form.setHorizontalSpacing(Spacing.LG)
+        form.setVerticalSpacing(Spacing.SM)
+        self._directory_field = QLineEdit(
+            QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.DownloadLocation
+            )
+        )
+        self._directory_field.setAccessibleName("Output directory")
+        self._browse_directory_button = QPushButton("browse")
+        directory_row = QHBoxLayout()
+        directory_row.addWidget(self._directory_field, 1)
+        directory_row.addWidget(self._browse_directory_button)
+        form.addRow("directory", directory_row)
+        self._filename_field = QLineEdit()
+        self._filename_field.setAccessibleName("Output filename")
+        self._extension_label = QLabel()
+        filename_row = QHBoxLayout()
+        filename_row.addWidget(self._filename_field, 1)
+        filename_row.addWidget(self._extension_label)
+        form.addRow("filename", filename_row)
+        for control in (
+            self._directory_field, self._browse_directory_button,
+            self._filename_field,
+        ):
+            control.setFixedHeight(Dimensions.CONTROL_HEIGHT)
+        self._overwrite_checkbox = QCheckBox("overwrite existing file")
+        layout.addLayout(form)
+        layout.addWidget(self._overwrite_checkbox)
+        self._destination_status = QLabel()
+        self._output_path_label = QLabel()
+        for label in (self._output_path_label, self._destination_status):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            label.setSizePolicy(
+                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+            )
+            layout.addWidget(label)
+        self._directory_field.textChanged.connect(self._refresh_destination)
+        self._filename_field.textChanged.connect(self._refresh_destination)
+        self._overwrite_checkbox.toggled.connect(self._refresh_destination)
+        self._browse_directory_button.clicked.connect(self._browse_directory)
+        return section
+
+    def _browse_directory(self) -> None:
+        if self._disposed:
+            return
+        directory = QFileDialog.getExistingDirectory(
+            self, "Select output directory", self._directory_field.text()
+        )
+        if directory:
+            self._directory_field.setText(directory)
+
+    def _reset_destination(self, media: RemoteMediaInfo | None) -> None:
+        with QSignalBlocker(self._filename_field), QSignalBlocker(self._overwrite_checkbox):
+            self._filename_field.setText(
+                self._suggest_filename(media.title) if media is not None else ""
+            )
+            self._overwrite_checkbox.setChecked(False)
+
+    def _build_download_request(self) -> DownloadRequest:
+        selection = self.selection
+        if self._disposed or not self.media_ready or selection is None:
+            raise ValidationError("Select compatible formats first.")
+        filename = self._filename_field.text()
+        self._validate_filename(filename)
+        directory = self._directory_field.text()
+        if not directory.strip():
+            raise ValidationError("An output directory is required.")
+        folder = Path(directory).expanduser()
+        if not folder.is_absolute():
+            raise ValidationError("The output directory must be absolute.")
+        destination = resolve_download_destination(
+            folder / (filename + selection.container.extension)
+        )
+        request = DownloadRequest(
+            url=self.url,
+            output_path=destination,
+            mode=self._mode_combo.currentData(),
+            format_ids=selection.format_ids,
+            overwrite=self._overwrite_checkbox.isChecked(),
+        )
+        validate_download_request(request)
+        validate_download_destination(destination, overwrite=request.overwrite)
+        return request
+
+    @property
+    def download_request(self) -> DownloadRequest | None:
+        """Return a freshly validated request, if configuration is ready."""
+        try:
+            return self._build_download_request()
+        except (ValidationError, FileOperationError, OSError, RuntimeError, ValueError):
+            return None
+
+    @property
+    def download_ready(self) -> bool:
+        return not self.is_downloading and self.download_request is not None
+
+    def _refresh_destination(self) -> None:
+        self._update_destination_feedback()
+        if hasattr(self, "_execution_section"):
+            self._refresh_execution_controls()
+
+    def _update_destination_feedback(self) -> None:
+        self._output_path_label.clear()
+        self._destination_status.clear()
+        self._extension_label.setText(
+            self._container_combo.currentData() or "" if self.media_ready else ""
+        )
+        if self._disposed or self._media_info is None:
+            return
+        try:
+            request = self._build_download_request()
+        except (ValidationError, FileOperationError, OSError, RuntimeError, ValueError) as error:
+            self._destination_status.setText(str(error))
+            return
+        self._output_path_label.setText(str(request.output_path))
+        self._destination_status.setText("ready to download")
+
+    @property
+    def is_downloading(self) -> bool:
+        return self._submitting_download or self._active_download is not None
+
+    @property
+    def download_result(self) -> DownloadResult | None:
+        return self._download_result
+
+    def _build_execution_section(self) -> QWidget:
+        section, layout = self._create_section("download execution")
+        self._download_button = QPushButton("download")
+        self._cancel_download_button = QPushButton("cancel")
+        row = QHBoxLayout()
+        for button in (self._download_button, self._cancel_download_button):
+            button.setFixedHeight(Dimensions.CONTROL_HEIGHT)
+            row.addWidget(button)
+        row.addStretch()
+        layout.addLayout(row)
+        self._download_status = QLabel()
+        self._download_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._download_status.setWordWrap(True)
+        layout.addWidget(self._download_status)
+        self._download_progress = QProgressBar()
+        self._download_progress.setAccessibleName("Download progress")
+        self._download_progress.hide()
+        layout.addWidget(self._download_progress)
+        self._download_button.clicked.connect(self.start_download)
+        self._cancel_download_button.clicked.connect(self.cancel_download)
+        return section
+
+    def _refresh_execution_controls(self) -> None:
+        task = self._active_download
+        self._execution_section.setVisible(not self._disposed and self.media_ready)
+        self._download_button.setEnabled(not self._disposed and self.download_ready)
+        self._cancel_download_button.setEnabled(
+            not self._disposed and task is not None and task.status == TaskStatus.RUNNING
+        )
+
+    def _clear_download_feedback(self) -> None:
+        self._download_result = None
+        self._refresh_result_presentation()
+        self._download_status.clear()
+        self._download_progress.hide()
+
+    def start_download(self) -> None:
+        if self._disposed or self.is_downloading or self.is_extracting:
+            return
+        self._clear_download_feedback()
+        request = self.download_request
+        if request is None:
+            self._refresh_destination()
+            self._download_status.setText("Configure a valid download first.")
+            return
+        self._submitting_download = True
+        self._download_status.setText("starting download...")
+        self._download_progress.setRange(0, 0)
+        self._download_progress.show()
+        self._update_controls()
+        try:
+            task = self._download_service.submit(request)
+            if self._disposed:
+                if task.status == TaskStatus.RUNNING:
+                    self._task_manager.request_cancellation(task.id)
+                return
+            self._active_download = task
+        except Exception as error:
+            self._download_status.setText(str(error) or type(error).__name__)
+            self._download_progress.hide()
+        finally:
+            self._submitting_download = False
+            self._update_controls()
+        self._sync_download_task()
+
+    def cancel_download(self) -> None:
+        task = self._active_download
+        if task is not None and task.status == TaskStatus.RUNNING:
+            self._task_manager.request_cancellation(task.id)
+
+    def _on_download_event(
+        self, event: TaskProgressChanged | TaskStateChanged | TaskFinished,
+    ) -> None:
+        task = self._active_download
+        if self._disposed or task is None or event.task_id != task.id:
+            return
+        # Terminal state changes precede TaskFinished.
+        if isinstance(event, TaskStateChanged) and task.is_finished:
+            return
+        self._sync_download_task()
+
+    def _sync_download_task(self) -> None:
+        task = self._active_download
+        if self._disposed or task is None:
+            return
+        if task.progress is not None:
+            self._download_progress.setRange(0, 100)
+            self._download_progress.setValue(int(task.progress))
+        if task.status == TaskStatus.CANCELLING:
+            self._download_status.setText("cancelling download...")
+        elif task.status == TaskStatus.RUNNING:
+            self._download_status.setText("downloading...")
+        elif task.is_finished:
+            self._active_download = None
+            if task.status == TaskStatus.COMPLETED and isinstance(task.result, DownloadResult):
+                self._download_result = task.result
+                self._download_status.setText("download complete")
+            elif task.status == TaskStatus.CANCELLED:
+                self._download_status.setText("download cancelled")
+            else:
+                self._download_status.setText(task.error or "Invalid download result.")
+            self._refresh_result_presentation()
+            self._refresh_destination()
+        self._update_controls()
+
+    def _build_result_section(self) -> QWidget:
+        section, layout = self._create_section("download result")
+        form = QFormLayout()
+        self._result_fields: dict[str, QLabel] = {}
+
+        for key, name in (
+            ("filename", "filename"),
+            ("size", "file size"),
+            ("elapsed", "elapsed time"),
+            ("path", "output path"),
+        ):
+            label = QLabel(name)
+            label.setProperty("textRole", "secondary")
+            value = QLabel()
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setWordWrap(True)
+            value.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            value.setSizePolicy(
+                QSizePolicy.Policy.Ignored,
+                QSizePolicy.Policy.Preferred,
+            )
+            self._result_fields[key] = value
+            form.addRow(label, value)
+
+        layout.addLayout(form)
+        row = QHBoxLayout()
+        self._open_output_button = QPushButton("open file")
+        self._reveal_output_button = QPushButton("show in Explorer")
+        for button in (self._open_output_button, self._reveal_output_button):
+            button.setFixedHeight(Dimensions.CONTROL_HEIGHT)
+            row.addWidget(button)
+        row.addStretch()
+        layout.addLayout(row)
+
+        self._result_message = QLabel()
+        self._result_message.setTextFormat(Qt.TextFormat.PlainText)
+        self._result_message.setWordWrap(True)
+        self._result_message.setProperty("textRole", "secondary")
+        layout.addWidget(self._result_message)
+
+        self._open_output_button.clicked.connect(self._open_output)
+        self._reveal_output_button.clicked.connect(self._reveal_output)
+        return section
+
+    @staticmethod
+    def _format_result_size(size: int) -> str:
+        if size < 1024:
+            return f"{size} B"
+        value = float(size)
+        for unit in ("KiB", "MiB", "GiB", "TiB"):
+            value /= 1024
+            if value < 1024 or unit == "TiB":
+                return f"{value:.2f} {unit}"
+        raise AssertionError("Unreachable size unit.")
+
+    def _refresh_result_presentation(self) -> None:
+        result = self._download_result
+        available = result is not None and not self._disposed
+        values = {}
+        if result is not None and available:
+            values = {
+                "filename": result.output_path.name,
+                "size": self._format_result_size(result.output_size),
+                "elapsed": f"{result.elapsed_time:.2f} seconds",
+                "path": str(result.output_path),
+            }
+
+        for key, field in self._result_fields.items():
+            field.setText(values.get(key, ""))
+
+        self._result_message.clear()
+        self._result_message.hide()
+        self._open_output_button.setEnabled(available)
+        self._reveal_output_button.setEnabled(available)
+        self._result_section.setVisible(available)
+
+    def _set_result_message(self, message: str) -> None:
+        self._result_message.setText(message)
+        self._result_message.show()
+
+    def _get_result_output(self) -> Path | None:
+        result = self._download_result
+        if self._disposed or self.is_downloading or result is None:
+            return None
+
+        path = result.output_path
+        try:
+            validate_local_path(path)
+            if not path.is_absolute() or path.is_symlink() or not path.is_file():
+                raise ValidationError(
+                    "The downloaded output file is no longer available."
+                )
+        except (ValidationError, OSError) as error:
+            self._set_result_message(str(error))
+            return None
+        return path
+
+    def _open_output(self) -> None:
+        path = self._get_result_output()
+        if path is None:
+            return
+        try:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                raise OSError("Unable to open the downloaded file.")
+        except OSError as error:
+            self._set_result_message(str(error))
+            return
+        self._set_result_message("output file open requested")
+
+    def _reveal_output(self) -> None:
+        path = self._get_result_output()
+        if path is None:
+            return
+        try:
+            started, _ = QProcess.startDetached(
+                "explorer.exe", ["/select,", str(path)]
+            )
+            if not started:
+                raise OSError("Unable to launch File Explorer.")
+        except OSError as error:
+            self._set_result_message(str(error))
+            return
+        self._set_result_message("output location open requested")

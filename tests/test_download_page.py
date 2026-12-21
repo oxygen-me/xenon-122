@@ -18,7 +18,10 @@ from xenon.core.remote_media import (
     RemoteFormat,
     RemoteMediaInfo,
 )
-from xenon.core.tasks import TaskManager
+from xenon.core.tasks import TaskManager, TaskStatus
+from xenon.core.download import DownloadResult
+from xenon.engines.download import DownloadEngine
+from xenon.services.download import DownloadService
 from xenon.engines.ytdlp import YtDlpEngine
 from xenon.gui.pages.download import DownloadPage
 from xenon.services.remote_extraction import (
@@ -89,11 +92,27 @@ def service(engine, manager):
 
 
 @pytest.fixture
-def page(event_bus, manager, service, qtbot):
+def download_engine():
+    engine = Mock(spec=DownloadEngine)
+    def download(request, *, is_cancelled, on_progress):
+        on_progress(50)
+        return DownloadResult(request.url, request.output_path, 1024, 1.0)
+    engine.download.side_effect = download
+    return engine
+
+
+@pytest.fixture
+def download_service(download_engine, manager):
+    return DownloadService(download_engine, manager)
+
+
+@pytest.fixture
+def page(event_bus, manager, service, download_service, qtbot):
     page = DownloadPage(
         event_bus=event_bus,
         task_manager=manager,
         extraction_service=service,
+        download_service=download_service,
     )
 
     yield page
@@ -101,7 +120,7 @@ def page(event_bus, manager, service, qtbot):
     page.dispose()
 
     qtbot.waitUntil(
-        lambda: not manager.get_all(),
+        lambda: all(manager.can_remove(task.id) for task in manager.get_all()),
         timeout=5000,
     )
 
@@ -1462,3 +1481,334 @@ def test_selection_remux(page, manager, qtbot):
     assert page.selection is not None
     assert page.selection.requires_remux
     assert "remux" in page._selection_summary.text()
+
+
+@pytest.fixture
+def destination_page(page, manager, qtbot, tmp_path):
+    extract_media(page, manager, qtbot)
+    page._directory_field.setText(str(tmp_path))
+    return page
+
+
+def test_destination_initial(page):
+    assert page._destination_section.isHidden()
+    assert page.download_request is None
+    assert not page.download_ready
+
+
+def test_destination_request(destination_page, tmp_path):
+    page = destination_page
+    request = page.download_request
+    assert request is not None
+    assert request.output_path == tmp_path.resolve() / "Example media.mp4"
+    assert request.url == URL
+    assert request.format_ids == ("18",)
+    assert not request.overwrite
+    assert page.download_ready
+    assert not page._destination_section.isHidden()
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "CON", "NUL.txt", "a/b", "a\\b", "a:b", "a.", "a "])
+def test_destination_invalid_filename(destination_page, name):
+    destination_page._filename_field.setText(name)
+    assert destination_page.download_request is None
+    assert not destination_page.download_ready
+
+
+@pytest.mark.parametrize("title, expected", [("a/b:c", "a_b_c"), ("CON", "media"), ("...", "media"), ("Example. ", "Example")])
+def test_destination_suggest_filename(page, title, expected):
+    assert page._suggest_filename(title) == expected
+
+
+def test_destination_container_change(destination_page, tmp_path):
+    page = destination_page
+    page._filename_field.setText("custom")
+    page._container_combo.setCurrentIndex(page._container_combo.findData(".mkv"))
+    request = page.download_request
+    assert request is not None
+    assert request.output_path == tmp_path.resolve() / "custom.mkv"
+    assert page._extension_label.text() == ".mkv"
+
+
+def test_destination_existing_file(destination_page, tmp_path):
+    page = destination_page
+    (tmp_path / "Example media.mp4").write_bytes(b"existing")
+    assert page.download_request is None
+    page._overwrite_checkbox.setChecked(True)
+    request = page.download_request
+    assert request is not None
+    assert request.overwrite
+    page._overwrite_checkbox.setChecked(False)
+    assert page.download_request is None
+
+
+def test_destination_existing_directory(destination_page, tmp_path):
+    (tmp_path / "Example media.mp4").mkdir()
+    destination_page._overwrite_checkbox.setChecked(True)
+    assert destination_page.download_request is None
+
+
+@pytest.mark.parametrize("directory", ["", "relative"])
+def test_destination_invalid_directory(destination_page, directory):
+    destination_page._directory_field.setText(directory)
+    assert destination_page.download_request is None
+
+
+def test_destination_missing_directory(destination_page, tmp_path):
+    destination_page._directory_field.setText(str(tmp_path / "missing"))
+    assert destination_page.download_request is None
+
+
+def test_destination_invalid_selection(destination_page):
+    destination_page._method_combo.setCurrentIndex(1)
+    assert destination_page.download_request is None
+
+
+def test_destination_invalidation(destination_page):
+    page = destination_page
+    page._overwrite_checkbox.setChecked(True)
+    page.set_url(OTHER_URL)
+    assert page.download_request is None
+    assert page._destination_section.isHidden()
+    assert not page._overwrite_checkbox.isChecked()
+    assert page._filename_field.text() == ""
+
+
+def test_destination_dispose(destination_page):
+    destination_page.dispose()
+    assert destination_page.download_request is None
+    assert destination_page._destination_section.isHidden()
+
+
+def test_destination_browse(destination_page, tmp_path, monkeypatch):
+    from xenon.gui.pages.download import QFileDialog
+
+    folder = tmp_path / "chosen"
+    folder.mkdir()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(folder))
+    destination_page._browse_directory_button.click()
+    request = destination_page.download_request
+    assert request is not None
+    assert request.output_path.parent == folder.resolve()
+
+
+def test_destination_browse_cancel(destination_page, monkeypatch):
+    from xenon.gui.pages.download import QFileDialog
+
+    previous = destination_page._directory_field.text()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: "")
+    destination_page._browse_directory_button.click()
+    assert destination_page._directory_field.text() == previous
+
+
+def wait_download(qtbot, page, manager):
+    qtbot.waitUntil(lambda: not page.is_downloading and all(
+        manager.can_remove(task.id) for task in manager.get_all()
+    ), timeout=5000)
+
+
+def test_execution_initial(page):
+    assert not page.is_downloading
+    assert page.download_result is None
+    assert page._execution_section.isHidden()
+    assert not page._download_button.isEnabled()
+
+
+def test_execution_success(destination_page, manager, qtbot, download_engine):
+    page = destination_page
+    request = page.download_request
+    assert page._download_button.isEnabled()
+    page._download_button.click()
+    wait_download(qtbot, page, manager)
+    assert page.download_result is not None
+    assert request is not None
+    assert page.download_result.output_path == request.output_path
+    assert page._download_progress.value() == 100
+    assert page._download_status.text() == "download complete"
+    assert manager.get_all()[0].status == TaskStatus.COMPLETED
+    assert download_engine.download.call_count == 1
+
+
+def test_execution_invalid_destination(destination_page, download_engine, tmp_path):
+    (tmp_path / "Example media.mp4").write_bytes(b"existing")
+    destination_page.start_download()
+    download_engine.download.assert_not_called()
+    assert not destination_page._download_button.isEnabled()
+
+
+def test_execution_failure(destination_page, manager, qtbot, download_engine):
+    download_engine.download.side_effect = RuntimeError("<b>failed</b>")
+    destination_page.start_download()
+    wait_download(qtbot, destination_page, manager)
+    assert destination_page.download_result is None
+    assert destination_page._result_section.isHidden()
+    assert destination_page._download_status.text() == "<b>failed</b>"
+    assert destination_page._download_button.isEnabled()
+    assert manager.get_all()[0].status == TaskStatus.FAILED
+
+
+def test_execution_submission_failure(destination_page, download_service, monkeypatch):
+    monkeypatch.setattr(download_service, "submit", Mock(side_effect=RuntimeError("submit failed")))
+    destination_page.start_download()
+    assert not destination_page.is_downloading
+    assert destination_page._download_status.text() == "submit failed"
+    assert destination_page._download_button.isEnabled()
+
+
+@pytest.mark.parametrize("dispose", [False, True])
+def test_execution_cancellation(destination_page, manager, qtbot, download_engine, dispose):
+    page = destination_page
+    started = Event()
+    def download(request, *, is_cancelled, on_progress):
+        on_progress(35)
+        started.set()
+        wait_for_cancellation(is_cancelled)
+        raise OperationCancelledError("cancelled")
+    download_engine.download.side_effect = download
+    page.start_download()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    qtbot.waitUntil(lambda: page._download_progress.value() == 35, timeout=5000)
+    assert not page._url_field.isEnabled()
+    assert not page._selection_section.isEnabled()
+    assert not page._destination_section.isEnabled()
+    page.start_download()
+    page.set_url(OTHER_URL)
+    assert page.url == URL
+    if dispose:
+        page.dispose()
+    else:
+        page.cancel_download()
+        assert page._download_status.text() == "cancelling download..."
+        assert not page._cancel_download_button.isEnabled()
+    wait_download(qtbot, page, manager)
+    assert manager.get_all()[0].status == TaskStatus.CANCELLED
+    assert download_engine.download.call_count == 1
+    assert page.download_result is None
+    if not dispose:
+        assert page._download_status.text() == "download cancelled"
+        assert page._url_field.isEnabled()
+        assert page._selection_section.isEnabled()
+        assert page._destination_section.isEnabled()
+
+
+def test_execution_late_cancellation(destination_page, manager, qtbot, download_engine):
+    started = Event()
+    def download(request, *, is_cancelled, on_progress):
+        started.set()
+        wait_for_cancellation(is_cancelled)
+        return DownloadResult(request.url, request.output_path, 1024, 1.0)
+    download_engine.download.side_effect = download
+    destination_page.start_download()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    destination_page.cancel_download()
+    wait_download(qtbot, destination_page, manager)
+    assert destination_page.download_result is not None
+    assert destination_page._download_status.text() == "download complete"
+
+
+@pytest.fixture
+def completed_page(destination_page, manager, qtbot):
+    page = destination_page
+    page.start_download()
+    wait_download(qtbot, page, manager)
+    assert page.download_result is not None
+    return page
+
+
+def test_result_initial(page):
+    assert page._result_section.isHidden()
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+
+
+def test_result_summary(completed_page):
+    page = completed_page
+    result = page.download_result
+    assert not page._result_section.isHidden()
+    assert page._result_fields["filename"].text() == result.output_path.name
+    assert page._result_fields["size"].text() == "1.00 KiB"
+    assert page._result_fields["elapsed"].text() == "1.00 seconds"
+    assert page._result_fields["path"].text() == str(result.output_path)
+    assert all(field.textFormat() == Qt.TextFormat.PlainText
+               for field in page._result_fields.values())
+
+
+@pytest.mark.parametrize("size, expected", [
+    (0, "0 B"), (1023, "1023 B"), (1024, "1.00 KiB"),
+    (1024**2, "1.00 MiB"), (1024**3, "1.00 GiB"),
+    (1024**4, "1.00 TiB"),
+])
+def test_result_size(size, expected):
+    assert DownloadPage._format_result_size(size) == expected
+
+
+@pytest.mark.parametrize("action", ["source", "extract", "dispose", "download"])
+def test_result_invalidation(completed_page, action):
+    page = completed_page
+    if action == "source":
+        page.set_url(OTHER_URL)
+    elif action == "extract":
+        page.start_extraction()
+    elif action == "dispose":
+        page.dispose()
+    else:
+        page.start_download()
+    assert page.download_result is None
+    assert page._result_section.isHidden()
+    assert not page._open_output_button.isEnabled()
+    assert not page._reveal_output_button.isEnabled()
+    assert all(not field.text() for field in page._result_fields.values())
+
+
+def test_result_preserved_on_configuration_edit(completed_page):
+    page = completed_page
+    result = page.download_result
+    page._filename_field.setText("another")
+    page._method_combo.setCurrentIndex(1)
+    assert page.download_result is result
+    assert not page._result_section.isHidden()
+
+
+@pytest.mark.parametrize("action", ["open", "reveal"])
+@pytest.mark.parametrize("outcome", ["success", "false", "exception", "missing", "directory"])
+def test_result_desktop_action(completed_page, monkeypatch, action, outcome):
+    from xenon.gui.pages.download import QDesktopServices, QProcess
+    from PySide6.QtCore import QUrl
+
+    page = completed_page
+    path = page.download_result.output_path
+    if outcome == "directory":
+        path.mkdir()
+    elif outcome != "missing":
+        path.write_bytes(b"media")
+
+    success = outcome == "success"
+    launch = Mock(return_value=success if action == "open" else (success, 123))
+    if outcome == "exception":
+        launch.side_effect = OSError("launch failed")
+
+    if action == "open":
+        monkeypatch.setattr(QDesktopServices, "openUrl", launch)
+        page._open_output_button.click()
+    else:
+        monkeypatch.setattr(QProcess, "startDetached", launch)
+        page._reveal_output_button.click()
+
+    if outcome in {"missing", "directory"}:
+        launch.assert_not_called()
+        assert "no longer available" in page._result_message.text()
+    else:
+        if action == "open":
+            launch.assert_called_once_with(QUrl.fromLocalFile(str(path)))
+        else:
+            launch.assert_called_once_with("explorer.exe", ["/select,", str(path)])
+        if success:
+            assert "requested" in page._result_message.text()
+        elif outcome == "exception":
+            assert page._result_message.text() == "launch failed"
+        else:
+            assert "Unable" in page._result_message.text()
+
+    assert page._download_status.text() == "download complete"
+    assert page.download_result is not None
+    assert not page._result_section.isHidden()
