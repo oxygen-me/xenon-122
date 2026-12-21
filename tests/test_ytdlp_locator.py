@@ -38,7 +38,7 @@ def run_command(monkeypatch):
     )
 
     monkeypatch.setattr(
-        "xenon.tools.ytdlp_locator.subprocess.run",
+        "xenon.tools.ytdlp_locator.run_managed",
         run,
     )
 
@@ -118,13 +118,7 @@ def test_validation_command(
             "--ignore-config",
             "--version",
         ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=5,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        check=False,
     )
 
 

@@ -4,6 +4,8 @@ import re
 import shutil
 import subprocess
 
+from xenon.tools.managed_capture import run_managed
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,8 +66,8 @@ class YtDlpLocator:
 
     @staticmethod
     def _validate_executable(
-        path: Path,
-        source: str,
+            path: Path,
+            source: str,
     ) -> YtDlpInstallation | None:
         try:
             path = path.expanduser().resolve()
@@ -73,26 +75,20 @@ class YtDlpLocator:
             if not path.is_file():
                 return None
 
-            result = subprocess.run(
+            result = run_managed(
                 [
                     str(path),
                     "--ignore-config",
                     "--version",
                 ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                check=False,
             )
 
         except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            subprocess.TimeoutExpired,
+                OSError,
+                RuntimeError,
+                ValueError,
+                subprocess.TimeoutExpired,
         ):
             return None
 

@@ -6,6 +6,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from xenon.tools.managed_capture import run_managed
+
 
 @dataclass
 class FFmpegInstallation:
@@ -101,20 +103,17 @@ class FFmpegLocator:
             expected_name: str,
     ) -> bool:
         try:
-            result = subprocess.run(
+            result = run_managed(
                 [str(executable), "-version"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                check=False,
             )
+
         except (OSError, subprocess.TimeoutExpired):
             return False
 
         return (
                 result.returncode == 0
-                and result.stdout.startswith(f"{expected_name} version ")
+                and result.stdout.startswith(
+            f"{expected_name} version "
+        )
         )

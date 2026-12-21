@@ -5,6 +5,8 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
+from xenon.tools.managed_capture import run_managed
+
 from xenon.core.errors import (
     FFmpegCapabilityError,
     FFmpegExecutionError,
@@ -135,10 +137,10 @@ class FFmpegCapabilityDiscovery:
         )
 
     def _query(
-        self,
-        executable: Path,
-        argument: str,
-        is_cancelled: Callable[[], bool] | None,
+            self,
+            executable: Path,
+            argument: str,
+            is_cancelled: Callable[[], bool] | None,
     ) -> str:
         self._check_cancellation(is_cancelled)
 
@@ -149,16 +151,16 @@ class FFmpegCapabilityDiscovery:
         ]
 
         try:
-            result = subprocess.run(
+            result = run_managed(
                 command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=self.QUERY_TIMEOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                check=False,
+                is_cancelled=is_cancelled,
             )
+
+        except OperationCancelledError as error:
+            raise OperationCancelledError(
+                "FFmpeg capability discovery was cancelled."
+            ) from error
 
         except subprocess.TimeoutExpired as error:
             raise FFmpegCapabilityError(
@@ -175,9 +177,9 @@ class FFmpegCapabilityDiscovery:
 
         if result.returncode != 0:
             message = (
-                result.stderr.strip()
-                or f"FFmpeg exited with code "
-                f"{result.returncode}."
+                    result.stderr.strip()
+                    or f"FFmpeg exited with code "
+                       f"{result.returncode}."
             )
 
             raise FFmpegExecutionError(message)

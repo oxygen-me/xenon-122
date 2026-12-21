@@ -20,7 +20,10 @@ def test_valid_executable(monkeypatch, name):
             stderr="",
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        "xenon.tools.ffmpeg_locator.run_managed",
+        fake_run,
+    )
 
     assert FFmpegLocator._validate_executable(executable, name)
 
@@ -34,7 +37,10 @@ def test_rejects_nonzero_exit_code(monkeypatch):
             stderr="Execution failed.",
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        "xenon.tools.ffmpeg_locator.run_managed",
+        fake_run,
+    )
 
     assert not FFmpegLocator._validate_executable(
         Path("ffmpeg.exe"),
@@ -51,7 +57,10 @@ def test_rejects_incorrect_executable(monkeypatch):
             stderr="",
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        "xenon.tools.ffmpeg_locator.run_managed",
+        fake_run,
+    )
 
     assert not FFmpegLocator._validate_executable(
         Path("ffmpeg.exe"),
@@ -63,7 +72,10 @@ def test_rejects_execution_error(monkeypatch):
     def fake_run(*args, **kwargs):
         raise OSError("Invalid executable")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        "xenon.tools.ffmpeg_locator.run_managed",
+        fake_run,
+    )
 
     assert not FFmpegLocator._validate_executable(
         Path("ffmpeg.exe"),
@@ -78,7 +90,10 @@ def test_rejects_timeout(monkeypatch):
             timeout=5,
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        "xenon.tools.ffmpeg_locator.run_managed",
+        fake_run,
+    )
 
     assert not FFmpegLocator._validate_executable(
         Path("ffmpeg.exe"),

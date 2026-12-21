@@ -65,8 +65,7 @@ def mock_run(monkeypatch):
     mock = Mock(side_effect=run)
 
     monkeypatch.setattr(
-        subprocess,
-        "run",
+        "xenon.engines.ffmpeg_capability_discovery.run_managed",
         mock,
     )
 
@@ -141,22 +140,10 @@ def test_query_options(discovery, mock_run):
     for call in mock_run.call_args_list:
         assert "-hide_banner" in call.args[0]
 
-        assert call.kwargs["capture_output"]
-        assert call.kwargs["text"]
-        assert call.kwargs["encoding"] == "utf-8"
-        assert call.kwargs["errors"] == "replace"
-
-        assert (
-            call.kwargs["timeout"]
-            == engine.QUERY_TIMEOUT
-        )
-
-        assert (
-            call.kwargs["creationflags"]
-            == subprocess.CREATE_NO_WINDOW
-        )
-
-        assert not call.kwargs["check"]
+        assert call.kwargs == {
+            "timeout": engine.QUERY_TIMEOUT,
+            "is_cancelled": None,
+        }
 
 
 def test_missing_installation(
@@ -391,3 +378,98 @@ def test_no_hardware_accelerators(
     capabilities = engine.discover()
 
     assert capabilities.hardware_accelerators == ()
+
+
+def test_query_receives_cancellation_callback(
+    discovery,
+    mock_run,
+):
+    engine, _, _ = discovery
+
+    def cancelled():
+        return False
+
+    engine.discover(
+        is_cancelled=cancelled,
+    )
+
+    assert mock_run.call_count == 5
+
+    for call in mock_run.call_args_list:
+        assert (
+            call.kwargs["is_cancelled"]
+            is cancelled
+        )
+
+
+def test_cancellation_during_query(
+    discovery,
+    mock_run,
+):
+    engine, _, _ = discovery
+
+    cancelled = False
+
+    def run(command, **kwargs):
+        nonlocal cancelled
+
+        cancelled = True
+
+        assert kwargs["is_cancelled"]()
+
+        raise OperationCancelledError(
+            "Subprocess execution was cancelled."
+        )
+
+    mock_run.side_effect = run
+
+    with pytest.raises(
+        OperationCancelledError,
+        match="FFmpeg capability discovery was cancelled",
+    ):
+        engine.discover(
+            is_cancelled=lambda: cancelled,
+        )
+
+    mock_run.assert_called_once()
+
+
+def test_query_capture_failure_preserves_cause(
+    discovery,
+    mock_run,
+):
+    engine, _, _ = discovery
+
+    original = OSError("Pipe read failed")
+
+    mock_run.side_effect = original
+
+    with pytest.raises(
+        FFmpegExecutionError,
+        match="Pipe read failed",
+    ) as raised:
+        engine.discover()
+
+    assert raised.value.__cause__ is original
+
+
+def test_query_timeout_preserves_cause(
+    discovery,
+    mock_run,
+):
+    engine, _, _ = discovery
+
+    original = subprocess.TimeoutExpired(
+        cmd="ffmpeg",
+        timeout=engine.QUERY_TIMEOUT,
+    )
+
+    mock_run.side_effect = original
+
+    with pytest.raises(
+        FFmpegCapabilityError,
+        match="timed out: -encoders",
+    ) as raised:
+        engine.discover()
+
+    assert raised.value.__cause__ is original
