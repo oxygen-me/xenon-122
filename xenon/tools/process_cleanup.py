@@ -19,16 +19,25 @@ def cleanup_process(
 ) -> None:
     """Terminate a process tree and release its resources."""
 
+    failures: list[BaseException] = []
+
     try:
         process.terminate_tree()
         process.wait()
 
         for reader in readers:
-            reader.join()
+            try:
+                reader.join()
 
-    except BaseException:
-        if not preserve_exception:
-            raise
+            except BaseException as error:
+                failures.append(error)
+
+                logger.exception(
+                    "Unable to join managed process reader."
+                )
+
+    except BaseException as error:
+        failures.append(error)
 
         logger.exception(
             "Unable to terminate managed process."
@@ -38,10 +47,12 @@ def cleanup_process(
         try:
             process.close()
 
-        except BaseException:
-            if not preserve_exception:
-                raise
+        except BaseException as error:
+            failures.append(error)
 
             logger.exception(
                 "Unable to close managed process."
             )
+
+    if failures and not preserve_exception:
+        raise failures[0]

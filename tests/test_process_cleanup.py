@@ -179,3 +179,221 @@ def test_multiple_cleanup_failures(
 
     assert "Termination failed" in caplog.text
     assert "Close failed" in caplog.text
+
+
+def test_first_cleanup_failure_preserved(resources):
+    _, process, readers = resources
+
+    original = OSError("Termination failed")
+    secondary = OSError("Close failed")
+
+    process.terminate_tree.side_effect = original
+    process.close.side_effect = secondary
+
+    with pytest.raises(OSError) as raised:
+        cleanup_process(
+            process,
+            readers,
+        )
+
+    assert raised.value is original
+
+    process.close.assert_called_once_with()
+
+
+def test_wait_failure_preserved_when_close_fails(
+    resources,
+):
+    _, process, readers = resources
+
+    original = OSError("Wait failed")
+
+    process.wait.side_effect = original
+
+    process.close.side_effect = OSError(
+        "Close failed"
+    )
+
+    with pytest.raises(OSError) as raised:
+        cleanup_process(
+            process,
+            readers,
+        )
+
+    assert raised.value is original
+
+
+def test_remaining_readers_joined_after_failure(
+    resources,
+):
+    _, process, readers = resources
+
+    original = RuntimeError("Reader failed")
+
+    readers[0].join.side_effect = original
+
+    with pytest.raises(RuntimeError) as raised:
+        cleanup_process(
+            process,
+            readers,
+        )
+
+    assert raised.value is original
+
+    readers[0].join.assert_called_once_with()
+    readers[1].join.assert_called_once_with()
+
+    process.close.assert_called_once_with()
+
+
+def test_multiple_reader_failures_preserve_first(
+    resources,
+):
+    _, process, readers = resources
+
+    original = RuntimeError("First reader failed")
+
+    readers[0].join.side_effect = original
+
+    readers[1].join.side_effect = RuntimeError(
+        "Second reader failed"
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        cleanup_process(
+            process,
+            readers,
+        )
+
+    assert raised.value is original
+
+    readers[1].join.assert_called_once_with()
+
+    process.close.assert_called_once_with()
+
+
+def test_reader_failure_preserved_when_close_fails(
+    resources,
+):
+    _, process, readers = resources
+
+    original = RuntimeError("Reader failed")
+
+    readers[0].join.side_effect = original
+
+    process.close.side_effect = OSError(
+        "Close failed"
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        cleanup_process(
+            process,
+            readers,
+        )
+
+    assert raised.value is original
+
+
+def test_all_reader_failures_logged(
+    resources,
+    caplog,
+):
+    _, process, readers = resources
+
+    readers[0].join.side_effect = RuntimeError(
+        "First reader failed"
+    )
+
+    readers[1].join.side_effect = RuntimeError(
+        "Second reader failed"
+    )
+
+    process.close.side_effect = OSError(
+        "Close failed"
+    )
+
+    with caplog.at_level(logging.ERROR):
+        cleanup_process(
+            process,
+            readers,
+            preserve_exception=True,
+        )
+
+    assert "First reader failed" in caplog.text
+    assert "Second reader failed" in caplog.text
+    assert "Close failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["terminate_tree", "wait"],
+)
+def test_readers_not_joined_after_process_failure(
+    resources,
+    method,
+):
+    _, process, readers = resources
+
+    getattr(process, method).side_effect = OSError(
+        "Process cleanup failed"
+    )
+
+    with pytest.raises(OSError):
+        cleanup_process(
+            process,
+            readers,
+        )
+
+    for reader in readers:
+        reader.join.assert_not_called()
+
+    process.close.assert_called_once_with()
+
+
+def test_active_exception_preserved(resources):
+    _, process, readers = resources
+
+    original = ValueError("Execution failed")
+
+    process.terminate_tree.side_effect = OSError(
+        "Termination failed"
+    )
+
+    process.close.side_effect = OSError(
+        "Close failed"
+    )
+
+    with pytest.raises(ValueError) as raised:
+        try:
+            raise original
+
+        finally:
+            cleanup_process(
+                process,
+                readers,
+                preserve_exception=True,
+            )
+
+    assert raised.value is original
+
+
+def test_cleanup_preserves_base_exception(resources):
+    _, process, readers = resources
+
+    original = KeyboardInterrupt()
+
+    process.terminate_tree.side_effect = original
+
+    process.close.side_effect = OSError(
+        "Close failed"
+    )
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        cleanup_process(
+            process,
+            readers,
+        )
+
+    assert raised.value is original
+
+    process.close.assert_called_once_with()
