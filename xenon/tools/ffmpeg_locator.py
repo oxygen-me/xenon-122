@@ -26,31 +26,11 @@ class FFmpegLocator:
         self,
         managed_directory: Path,
         configured_directory: Path | None = None,
+        *, freeze_missing_managed: bool = False,
     ) -> None:
         self._managed_directory = managed_directory
+        self._managed_enabled = not freeze_missing_managed or managed_directory.is_dir()
         self._configured_directory = configured_directory
-
-    def locate(self) -> FFmpegInstallation | None:
-        """Find the first valid FFmpeg installation."""
-
-        candidates = (
-            (self._configured_directory, "configured"),
-            (self._managed_directory, "managed"),
-        )
-
-        for directory, source in candidates:
-            if directory is None:
-                continue
-
-            installation = self._validate_directory(
-                directory,
-                source,
-            )
-
-            if installation is not None:
-                return installation
-
-        return self._locate_from_path()
 
     @staticmethod
     def _validate_directory(
@@ -78,8 +58,41 @@ class FFmpegLocator:
             source=source,
         )
 
-    @staticmethod
-    def _locate_from_path() -> FFmpegInstallation | None:
+    def _candidate_allowed(self, directory: Path) -> bool:
+        if self._managed_enabled:
+            return True
+
+        return (
+                directory.expanduser().resolve()
+                != self._managed_directory.expanduser().resolve()
+        )
+
+    def locate(self) -> FFmpegInstallation | None:
+        """Find the first valid FFmpeg installation."""
+
+        candidates = (
+            (self._configured_directory, "configured"),
+            (self._managed_directory, "managed"),
+        )
+
+        for directory, source in candidates:
+            if directory is None:
+                continue
+
+            if not self._candidate_allowed(directory):
+                continue
+
+            installation = self._validate_directory(
+                directory,
+                source,
+            )
+
+            if installation is not None:
+                return installation
+
+        return self._locate_from_path()
+
+    def _locate_from_path(self) -> FFmpegInstallation | None:
         ffmpeg = shutil.which("ffmpeg.exe")
         ffprobe = shutil.which("ffprobe.exe")
 
@@ -92,7 +105,10 @@ class FFmpegLocator:
         if ffmpeg_path.parent != ffprobe_path.parent:
             return None
 
-        return FFmpegLocator._validate_directory(
+        if not self._candidate_allowed(ffmpeg_path.parent):
+            return None
+
+        return self._validate_directory(
             directory=ffmpeg_path.parent,
             source="path",
         )

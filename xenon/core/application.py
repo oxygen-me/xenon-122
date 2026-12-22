@@ -1,11 +1,14 @@
 """xenon-122 application composition and lifecycle."""
 
 from pathlib import Path
+import logging
 
 from platformdirs import user_data_dir
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QApplication
 
+from xenon.core.settings_persistence import SettingsStore
+from xenon.services.settings import SettingsService
 from xenon.core.library_persistence import LibraryStore
 from xenon.services.library import LibraryService
 from xenon.engines.torrent import TorrentEngine
@@ -57,6 +60,16 @@ class XenonApplication:
             )
         )
 
+        self.settings_service = SettingsService(
+            SettingsStore(self.data_directory / "settings.json")
+        )
+        if self.settings_service.startup_error is not None:
+            logging.getLogger(__name__).warning(
+                "Using default dependency settings: %s",
+                self.settings_service.startup_error,
+            )
+        settings = self.settings_service.active
+
         self.event_bus = EventBus()
         self.task_manager = TaskManager(self.event_bus)
 
@@ -64,6 +77,8 @@ class XenonApplication:
             managed_directory=(
                 self.data_directory / "tools" / "ffmpeg" / "bin"
             ),
+            configured_directory=settings.ffmpeg_directory,
+            freeze_missing_managed=True,
         )
 
         self._ffmpeg_availability_service = (
@@ -107,6 +122,8 @@ class XenonApplication:
             managed_directory=(
                     self.data_directory / "tools" / "yt-dlp"
             ),
+            configured_path=settings.ytdlp_path,
+            freeze_missing_managed=True,
         )
 
         self._ytdlp_availability_service = (
@@ -148,6 +165,8 @@ class XenonApplication:
             torrent_service=self._torrent_service,
             allow_magnets=True,
             library_service=self._library_service,
+            settings_service=self.settings_service,
+            tools_root=self.data_directory / "tools",
             ytdlp_availability_service=(
                 self._ytdlp_availability_service
             ),

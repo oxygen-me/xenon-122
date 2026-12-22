@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
 from xenon.core.errors import XenonError
 from xenon.core.torrent import TorrentRequest
 from xenon.gui.pages.library import LibraryPage
+from xenon.gui.pages.settings import SettingsPage
+from xenon.services.settings import SettingsService
 from xenon.services.library import LibraryService
 from xenon.gui.pages.torrent import TorrentPage
 from xenon.services.torrent import TorrentService
@@ -70,6 +72,8 @@ class Shell(QMainWindow):
             torrent_service: TorrentService | None = None,
             *, allow_magnets: bool = False,
             library_service: LibraryService | None = None,
+            settings_service: SettingsService | None = None,
+            tools_root: Path | None = None,
     ) -> None:
         super().__init__()
 
@@ -94,6 +98,9 @@ class Shell(QMainWindow):
         self._extraction_service = extraction_service
         self._download_service = download_service
         self._closing = False
+        self._tools_root = tools_root
+        self._settings_service = settings_service
+        self._settings_page = None
         self._library_service = library_service
         self._library_page = None
         self._torrent_service = torrent_service
@@ -273,6 +280,14 @@ class Shell(QMainWindow):
             self._library_page.convert_requested.connect(self._convert_library_file)
             self.register_page(PageId.LIBRARY, self._library_page)
 
+        if self._settings_service is not None:
+            self._settings_page = SettingsPage(
+                self._settings_service, self._event_bus,
+                self._ffmpeg_availability_service, self._ytdlp_availability_service,
+                task_manager=self._task_manager, tools_root=self._tools_root,
+            )
+            self.register_page(PageId.SETTINGS, self._settings_page)
+
         self.navigate(PageId.HOME)
 
     def _inspect_library_file(self, path: Path) -> None:
@@ -374,6 +389,9 @@ class Shell(QMainWindow):
             self._library_page.reload()
         elif page_id == PageId.CONVERT:
             self._ffmpeg_capability_service.check()
+        elif page_id == PageId.SETTINGS:
+            self._ffmpeg_availability_service.check()
+            self._ytdlp_availability_service.check()
         elif page_id == PageId.DOWNLOAD:
             self._ytdlp_availability_service.check()
             self._ffmpeg_availability_service.check()
@@ -548,6 +566,8 @@ class Shell(QMainWindow):
 
         if self._library_page is not None:
             self._library_page.dispose()
+        if self._settings_page is not None:
+            self._settings_page.dispose()
         self._inspect_page.dispose()
         self._convert_page.dispose()
         self._download_page.dispose()

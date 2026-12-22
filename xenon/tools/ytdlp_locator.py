@@ -32,37 +32,11 @@ class YtDlpLocator:
         self,
         managed_directory: Path,
         configured_path: Path | None = None,
+        *, freeze_missing_managed: bool = False,
     ) -> None:
         self._managed_directory = managed_directory
+        self._managed_enabled = not freeze_missing_managed or managed_directory.is_dir()
         self._configured_path = configured_path
-
-    def locate(self) -> YtDlpInstallation | None:
-        """Find the first valid yt-dlp installation."""
-
-        candidates = (
-            (
-                self._configured_path,
-                "configured",
-            ),
-            (
-                self._managed_directory / "yt-dlp.exe",
-                "managed",
-            ),
-        )
-
-        for path, source in candidates:
-            if path is None:
-                continue
-
-            installation = self._validate_executable(
-                path,
-                source,
-            )
-
-            if installation is not None:
-                return installation
-
-        return self._locate_from_path()
 
     @staticmethod
     def _validate_executable(
@@ -106,14 +80,57 @@ class YtDlpLocator:
             source=source,
         )
 
-    @staticmethod
-    def _locate_from_path() -> YtDlpInstallation | None:
+    def _candidate_allowed(self, path: Path) -> bool:
+        if self._managed_enabled:
+            return True
+
+        managed_path = self._managed_directory / "yt-dlp.exe"
+
+        return (
+                path.expanduser().resolve()
+                != managed_path.expanduser().resolve()
+        )
+
+    def locate(self) -> YtDlpInstallation | None:
+        """Find the first valid yt-dlp installation."""
+
+        candidates = (
+            (self._configured_path, "configured"),
+            (
+                self._managed_directory / "yt-dlp.exe",
+                "managed",
+            ),
+        )
+
+        for path, source in candidates:
+            if path is None:
+                continue
+
+            if not self._candidate_allowed(path):
+                continue
+
+            installation = self._validate_executable(
+                path,
+                source,
+            )
+
+            if installation is not None:
+                return installation
+
+        return self._locate_from_path()
+
+    def _locate_from_path(self) -> YtDlpInstallation | None:
         executable = shutil.which("yt-dlp.exe")
 
         if executable is None:
             return None
 
-        return YtDlpLocator._validate_executable(
-            Path(executable),
+        path = Path(executable)
+
+        if not self._candidate_allowed(path):
+            return None
+
+        return self._validate_executable(
+            path,
             "path",
         )
